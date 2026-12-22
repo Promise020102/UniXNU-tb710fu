@@ -83,12 +83,14 @@ def transform_armcpu(text):
          '                                                        boolean_t (*migrate_local_timers) (void)) __attribute__((weak_import));\n'
          'extern "C" void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id) __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));\n'
+         'extern "C" volatile uint32_t native_external_display_active __attribute__((weak_import));\n'
          'extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));\n'
          'extern "C" bool sheng_sched_has_active_gpu_render (void) __attribute__((weak_import));',
          'extern "C" __attribute__((weak)) boolean_t (*arm64_platform_idle_enter_hook) (cpu_id_t cpu_id, boolean_t no_local_timer,\n'
          '                                                                              boolean_t (*migrate_local_timers) (void));\n'
          'extern "C" __attribute__((weak)) void (*arm64_platform_idle_resume_hook) (cpu_id_t cpu_id);\n'
          'extern "C" __attribute__((weak)) volatile uint32_t native_legacy_panel_off;\n'
+         'extern "C" __attribute__((weak)) volatile uint32_t native_external_display_active = 0;\n'
          'extern "C" __attribute__((weak)) volatile uint32_t sheng_system_sleeping = 0;\n'
          'extern "C" __attribute__((weak)) bool sheng_sched_has_active_gpu_render (void) { return false; }'),
         # Enable PSCI CPU_SUSPEND idle core power-down during panel-off by default
@@ -229,6 +231,8 @@ def main():
     target = load_helper('tb710fu_armcpu_target', framework / 'scripts/kernel_target.py')
 
     driver = tree / 'refer/Tb710fuArmCpu'
+    if not driver.exists():
+        driver = framework / 'out/feeds/ArmCpu-55c46b3e'
     src = driver / 'ArmCpu.cpp'
     revision = subprocess.check_output(['git', '-C', str(driver), 'rev-parse', 'HEAD'], text=True).strip()
     if revision != '13a27d44b1693cfe9073af6ab6264f8a307eccf7':

@@ -406,12 +406,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     text = text.replace(anchor, """    bool nativeBrightness=false;
     IOReturn swap_submit(IOMFBSwapRec *record,IOUserClient *client,uint32_t *result) override {
         uint64_t nits=0;
+        bool hasBrightness=false;
         if(nativeBrightness && record) {
             auto bytes=reinterpret_cast<const uint8_t *>(record);
-            if(bytes[kSwapBrightnessFlag]&1)memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+            if(bytes[kSwapBrightnessFlag]&1){
+                memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+                hasBrightness=true;
+            }
         }
         IOReturn status=native_legacy_parent_swap_submit(this,record,client,result);
-        if(status==kIOReturnSuccess && nits)tb710fu_backlight_submit_native(nits);
+        if(status==kIOReturnSuccess && hasBrightness)tb710fu_backlight_submit_native(nits);
         return status;
     }
 """ + anchor, 1)

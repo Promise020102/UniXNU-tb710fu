@@ -42,6 +42,7 @@ extern "C" unsigned int pmap_cache_attributes(ppnum_t pn);
 #include "Tb710fuInput/Tb710fuInput.h"
 extern "C" {
 #include "Tb710fuInput/Tb710fuBacklightCore.h"
+bool tb710fu_backlight_native_is_zero(void);
 }
 
 namespace {
@@ -753,17 +754,36 @@ namespace {
 int gBlankPowerMode = -1;
 int gBlankDesired = 1;
 uint32_t gBlankOwnsOff = 0;
+uint64_t gBlankSleepTicks = 0;
 thread_call_t gBlankBacklightCall = nullptr;
 
 void applyBlankBacklight(thread_call_param_t, thread_call_param_t)
 {
     const bool on = __atomic_load_n(&gBlankDesired, __ATOMIC_ACQUIRE) != 0;
     if (on) {
-        if (__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE) && tb710fu_backlight_power(true)) {
-            __atomic_store_n(&gBlankOwnsOff, 0u, __ATOMIC_RELEASE);
-            printf("TB710FU GopDisplay: blank wake -> backlight ON\n");
+        if (tb710fu_backlight_native_is_zero()) {
+            return;
+        }
+        if (__atomic_load_n(&gBlankOwnsOff, __ATOMIC_ACQUIRE)) {
+            const uint64_t sleepTicks = __atomic_load_n(&gBlankSleepTicks, __ATOMIC_ACQUIRE);
+            const uint64_t nowTicks = mach_absolute_time();
+            uint64_t elapsedNs = 0;
+            if (sleepTicks != 0 && nowTicks >= sleepTicks) {
+                absolutetime_to_nanoseconds(nowTicks - sleepTicks, &elapsedNs);
+            }
+            if (elapsedNs < 12000000000ULL) {
+                __atomic_store_n(&gBlankOwnsOff, 0u, __ATOMIC_RELEASE);
+                printf("TB710FU GopDisplay: suppressing lock-screen wake (%llu ms after blank sleep) -> backlight stays OFF\n",
+                       (unsigned long long)(elapsedNs / 1000000ULL));
+                return;
+            }
+            if (tb710fu_backlight_power(true)) {
+                __atomic_store_n(&gBlankOwnsOff, 0u, __ATOMIC_RELEASE);
+                printf("TB710FU GopDisplay: blank wake -> backlight ON\n");
+            }
         }
     } else if (!tb710fu_backlight_is_off() && tb710fu_backlight_power(false)) {
+        __atomic_store_n(&gBlankSleepTicks, mach_absolute_time(), __ATOMIC_RELEASE);
         __atomic_store_n(&gBlankOwnsOff, 1u, __ATOMIC_RELEASE);
         printf("TB710FU GopDisplay: blank sleep -> backlight OFF\n");
     }

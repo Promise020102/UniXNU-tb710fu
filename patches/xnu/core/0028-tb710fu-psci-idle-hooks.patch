@@ -9,13 +9,29 @@ arm64_platform_idle_resume_hook to re-wake GICR and ICC_SRE_EL1 before
 resuming scheduler execution.
 --- a/osfmk/arm64/cpu.c
 +++ b/osfmk/arm64/cpu.c
-@@ -101,6 +101,32 @@
+@@ -101,6 +101,51 @@
  #endif
  void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
  unsigned int tb710fu_wake_ready;
++extern uint64_t running_timers_deadline(processor_t processor);
 +boolean_t (*arm64_platform_idle_enter_hook)(cpu_id_t cpu_id, boolean_t no_local_timer,
 +    boolean_t (*migrate_local_timers)(void)) = NULL;
 +void (*arm64_platform_idle_resume_hook)(cpu_id_t cpu_id) = NULL;
++
++static boolean_t
++tb710fu_cpu_has_no_local_timer(cpu_data_t *cpu_data_ptr)
++{
++	if (cpu_data_ptr->idle_timer_deadline != 0ULL) {
++		return FALSE;
++	}
++	if (cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime) {
++		return FALSE;
++	}
++	if (running_timers_deadline(PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr)) != EndOfAllTime) {
++		return FALSE;
++	}
++	return TRUE;
++}
 +
 +static boolean_t
 +tb710fu_migrate_local_timers(void)
@@ -28,6 +44,9 @@ resuming scheduler execution.
 +	if (cpu_data_ptr->idle_timer_deadline != 0ULL) {
 +		return FALSE;
 +	}
++	if (running_timers_deadline(current_processor()) != EndOfAllTime) {
++		return FALSE;
++	}
 +	if (cpu_data_ptr->rtclock_timer.deadline != EndOfAllTime) {
 +		int migrated = timer_queue_migrate(&cpu_data_ptr->rtclock_timer.queue,
 +		    &BootCpuData.rtclock_timer.queue);
@@ -37,18 +56,18 @@ resuming scheduler execution.
 +		cpu_data_ptr->rtclock_timer.deadline = EndOfAllTime;
 +		timer_resync_deadlines();
 +	}
-+	return (cpu_data_ptr->rtcPop == EndOfAllTime) ? TRUE : FALSE;
++	return tb710fu_cpu_has_no_local_timer(cpu_data_ptr);
 +}
  extern void arm64_force_wfi_clock_gate(void);
  #if defined(APPLETYPHOON)
  // <rdar://problem/15827409>
-@@ -610,10 +636,16 @@
+@@ -610,10 +655,16 @@
  		typhoon_prepare_for_wfi();
  #endif
  		__builtin_arm_dsb(DSB_SY);
 +		if (arm64_platform_idle_enter_hook != NULL &&
 +		    arm64_platform_idle_enter_hook(cpu_data_ptr->cpu_id,
-+		    cpu_data_ptr->rtcPop == EndOfAllTime,
++		    tb710fu_cpu_has_no_local_timer(cpu_data_ptr),
 +		    tb710fu_migrate_local_timers)) {
 +			/* Platform idle handled standby inline; skip WFI. */
 +		} else
@@ -61,7 +80,7 @@ resuming scheduler execution.
  #endif
  
  #if defined(APPLETYPHOON)
-@@ -665,6 +697,10 @@
+@@ -665,6 +716,10 @@
  
  	/* Back from WFI, unlock OSLAR and EDLAR. */
  	if (from_reset) {
