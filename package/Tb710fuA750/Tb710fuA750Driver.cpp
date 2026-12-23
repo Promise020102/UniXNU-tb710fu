@@ -349,6 +349,7 @@ uint32_t gScmApertureSupported = 0;
 uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
 uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
+uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
@@ -963,15 +964,33 @@ int stageGmuFirmwareAndHfi()
     dbMap->release();
     ShengGmuVoteInputs votes{};
     votes.chip_id = SHENG_GMU_CHIP_ID;
+    // Read SM8650 QFPROM gpu_speed_bin@0x221c209b bits[6:4] (TB710FU adt-input.dts).
+    // Speed-bin 0 selects qcom,gpu-pwrlevels-1 (14 active levels, up to 1000 MHz);
+    // other bins stay on qcom,gpu-pwrlevels-0 (12 active levels, up to 903 MHz).
+    uint32_t speedBin = 0xffu;
+    if (IOMemoryMap *qfMap = mapMmio(0x221c2000ull, 0x1000u)) {
+        const uint32_t w98 = mmioRead32(qfMap->getVirtualAddress(), 0x98u);
+        qfMap->release();
+        if (w98 != UINT32_MAX) speedBin = (w98 >> 28) & 7u;
+    }
+    gGpuSpeedBin = speedBin;
+    uint32_t speedBinEnable = 1u;
+    PE_parse_boot_argn("gpu-speedbin", &speedBinEnable, sizeof(speedBinEnable));
+    votes.max_opps = (speedBin == 0u && speedBinEnable == 1u) ? 15u : 13u;
     const ShengGmuDbStatus dbSt = ShengGmuCommandDbInputs(dbCopy, SHENG_GMU_COMMAND_DB_BYTES, 1u, &votes);
     AdrenoHfiStartupConfig hfiCfg{};
-    const AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
+    AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
         ? ShengGmuBuildStartup(&votes, &hfiCfg) : AdrenoHfiStartupInvalid;
+    if (buildSt != AdrenoHfiStartupSuccess && votes.max_opps > 13u && dbSt == ShengGmuDbSuccess) {
+        votes.max_opps = 13u;
+        buildSt = ShengGmuBuildStartup(&votes, &hfiCfg);
+    }
     IOFreeData(dbCopy, SHENG_GMU_COMMAND_DB_BYTES);
     if (buildSt != AdrenoHfiStartupSuccess) {
-        snprintf(gRepHfi, sizeof(gRepHfi), "fail votes db=%u build=%u", dbSt, buildSt);
+        snprintf(gRepHfi, sizeof(gRepHfi), "fail votes db=%u build=%u bin=%u", dbSt, buildSt, speedBin);
         return -8;
     }
+    gGpuActiveOpps = hfiCfg.gpu_count;
 
     uint32_t stockDvfs = 0;
     if (!PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) || stockDvfs != 1u) {
@@ -1011,8 +1030,8 @@ int stageGmuFirmwareAndHfi()
         if (x == AdrenoHfiSuccess) ackMask |= 1u << static_cast<unsigned>(stage);
     }
     if (x == AdrenoHfiSuccess && !hfiHealthy()) x = AdrenoHfiWaitError;
-    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u",
-             x, ackMask, ver, hdr, err, hfiCfg.gpu_count);
+    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u bin=%u",
+             x, ackMask, ver, hdr, err, hfiCfg.gpu_count, gGpuSpeedBin);
     if (x != AdrenoHfiSuccess) {
         gGmuDevice.poisoned = 1u;
         gGmuDevice.hfi.poisoned = 1u;
@@ -1748,7 +1767,9 @@ extern "C" bool tb710fu_backlight_is_off(void);
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
-    constexpr unsigned kTop = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
+    constexpr unsigned kMaxTable = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
+    const unsigned kTop = (gGpuActiveOpps > 1u && (gGpuActiveOpps - 1u) <= kMaxTable)
+                              ? (gGpuActiveOpps - 1u) : 12u;
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
     constexpr uint64_t kDownshiftNs = 180000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
