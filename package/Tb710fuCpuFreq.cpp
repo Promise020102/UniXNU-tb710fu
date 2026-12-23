@@ -181,6 +181,7 @@ struct Levels {
 };
 
 Window gDomain[kDomains], gL3;
+Window gCpuTsens0, gCpuTsens1;
 Levels gLevels[kDomains], gL3Levels;
 unsigned gMode = 4;
 uint32_t gCapKHz = 0;
@@ -215,6 +216,35 @@ inline uint32_t lutKHz(uint32_t row) {
     const uint32_t src = row >> 30;
     const uint32_t lval = row & 0xff;
     return src ? kXoKHz * lval : kGpllHalfKHz;
+}
+
+// SM8650 CPU TSENS v2 sensors (TB710FU adt-input.dts):
+//   tsens0@0xc228000: sensors 1..14 (cpuss-0..3, cpu-2-*, cpu-1-0/1-*)
+//   tsens1@0xc229000: sensors 1..5  (cpu-1-2-*, cpu-0-0/1-0)
+// Falls back to GPU TSENS only if both CPU TSENS windows are unavailable.
+constexpr uint64_t kCpuTsens0Base = 0xc228000ULL;
+constexpr uint64_t kCpuTsens1Base = 0xc229000ULL;
+
+int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSensor) {
+    if (!va) return -1;
+    int maxDeciC = -1;
+    for (unsigned s = firstSensor; s <= lastSensor; ++s) {
+        const unsigned off = 0xa0u + 4u * s;
+        uint32_t v = rd32(va, off);
+        for (unsigned t = 1u; !(v & (1u << 21)) && t < 3u; ++t) v = rd32(va, off);
+        if (v == UINT32_MAX || !(v & (1u << 21))) continue;
+        int16_t raw = static_cast<int16_t>(v & 0xfffu);
+        if (raw & 0x800) raw = static_cast<int16_t>(raw | 0xf000);
+        if (raw > -200 && raw < 1500 && raw > maxDeciC) maxDeciC = raw;
+    }
+    return maxDeciC;
+}
+
+int readCpuTsensDeciC() {
+    const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
+    const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
+    const int cpuMax = (t0 > t1) ? t0 : t1;
+    return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
 }
 
 inline uint16_t le16p(const uint8_t *p) {
@@ -606,19 +636,19 @@ void governorThread(void *, wait_result_t) {
         uint64_t maxPBusy = 0;
         const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
-        const int gpuTemp = tb710fu_a750_temp_deci_c();
+        const int cpuTemp = readCpuTsensDeciC();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
         // Mode-aware SM8650 thermal envelope (Saver: 82/87C, Balanced: 88/92C,
-        // Performance: 89/93C) keeps high-FPS gaming uncapped while protecting silicon.
+        // Performance: 89/93C) driven by CPU TSENS (tsens0+tsens1), decoupled from GPU die temp.
         static constexpr uint32_t kWarmCapKHz[kDomains] = {
             1900800u, 2649600u, 2956800u, 2649600u
         };
         static constexpr uint32_t kHotCapKHz[kDomains] = {
             1689600u, 2323200u, 2553600u, 2323200u
         };
-        const uint32_t *thermalCapKHz = (gpuTemp >= thermalPol.cpuHotTemp)
+        const uint32_t *thermalCapKHz = (cpuTemp >= thermalPol.cpuHotTemp)
                                             ? kHotCapKHz
-                                            : ((gpuTemp >= thermalPol.cpuWarmTemp) ? kWarmCapKHz : nullptr);
+                                            : ((cpuTemp >= thermalPol.cpuWarmTemp) ? kWarmCapKHz : nullptr);
         const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         IOLockLock(gLock);
@@ -669,7 +699,7 @@ void governorThread(void *, wait_result_t) {
             // higher floor. Only consider CPU demand outside those windows.
             const unsigned peerFloor = activity[d].update(
                 mode, d, busy[d], peerReady,
-                !screenOff, thermalCapKHz || gpuTemp <= 0);
+                !screenOff, thermalCapKHz || cpuTemp <= 0);
             if (d > 0 && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
                 while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
@@ -766,7 +796,7 @@ void governorThread(void *, wait_result_t) {
                     const unsigned offL3 = (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
-                if (gpuTemp >= 900) {
+                if (cpuTemp >= 900) {
                     const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
                 }
@@ -842,7 +872,7 @@ void governorThread(void *, wait_result_t) {
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (screenOff && wantDdr > 2u) wantDdr = 2u;
-                if (gpuTemp >= 910 && wantDdr > 8u) {
+                if (cpuTemp >= 910 && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
@@ -945,6 +975,8 @@ extern "C" void tb710fu_cpufreq_start(void) {
     gStage = 1;
     for (unsigned d = 0; d < kDomains; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     mapWindow(gL3, kL3Base);
+    mapWindow(gCpuTsens0, kCpuTsens0Base);
+    mapWindow(gCpuTsens1, kCpuTsens1Base);
 
     IOLockLock(gLock);
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
@@ -971,11 +1003,12 @@ extern "C" void tb710fu_cpufreq_start(void) {
 }
 
 extern "C" void tb710fu_cpufreq_report(void) {
-    const int gpuTemp = tb710fu_a750_temp_deci_c();
+    const int cpuTemp = readCpuTsensDeciC();
     const auto &tpol = TbPower::thermalPolicy(tb710fu_power_mode());
-    const unsigned tcap = (gpuTemp >= tpol.cpuHotTemp) ? 2u : ((gpuTemp >= tpol.cpuWarmTemp) ? 1u : 0u);
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
+    const unsigned tcap = (cpuTemp >= tpol.cpuHotTemp) ? 2u : ((cpuTemp >= tpol.cpuWarmTemp) ? 1u : 0u);
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
            gMode, gStage, gFrameMs, gFramePct, tcap,
+           cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
            gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
