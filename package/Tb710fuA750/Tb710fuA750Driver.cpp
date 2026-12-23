@@ -748,9 +748,9 @@ int stageGmuClocks()
 // ---- Stage 5: GMU SMMU CB1 (native 4 KiB CPU pages, SID 5, ACTLR=0x32b) ----
 IOReturn stageGmuDma()
 {
-    NativeAdrenoCpuState cpu4k{};
-    if (NativeAdrenoQueryCpu4K(&cpu4k) != kIOReturnSuccess) {
-        snprintf(gRepGmuDma, sizeof(gRepGmuDma), "fail not-4k tcr=%llx", (unsigned long long)cpu4k.tcr);
+    NativeAdrenoCpuState cpuPages{};
+    if (NativeAdrenoQueryCpuPages(&cpuPages) != kIOReturnSuccess) {
+        snprintf(gRepGmuDma, sizeof(gRepGmuDma), "fail cpu-pages tcr=%llx", (unsigned long long)cpuPages.tcr);
         return kIOReturnUnsupported;
     }
     // Hold GMU in reset before building SMMU bank 1.

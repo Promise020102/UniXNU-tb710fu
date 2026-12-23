@@ -710,7 +710,7 @@ extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k, unsigned c
     for (unsigned i = 0; i < count; ++i) {
         const uint64_t page = pages4k[i] & ~0xfffull;
         if (!pmap_valid_address(page)) continue;
-        if (!(pmap_cache_attributes(static_cast<ppnum_t>(page >> 12)) & VM_MEM_NOT_CACHEABLE)) {
+        if (!(pmap_cache_attributes(static_cast<ppnum_t>(page >> PAGE_SHIFT)) & VM_MEM_NOT_CACHEABLE)) {
             return false;
         }
     }
