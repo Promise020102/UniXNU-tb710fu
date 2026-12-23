@@ -451,6 +451,12 @@ def build_native_metal_v2(
     for patch in patches:
         run(["git", "apply", "--no-index", "--check", patch], cwd=source_view)
         run(["git", "apply", "--no-index", patch], cwd=source_view)
+    diag_mm = source_view / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    diag_bytes = diag_mm.read_bytes()
+    diag_text = diag_bytes.decode("utf-8", errors="replace")
+    print(f"[DIAG] mm sha256={hashlib.sha256(diag_bytes).hexdigest()} bytes={len(diag_bytes)} "
+          f"lines={diag_text.count(chr(10))} videoPool={diag_text.count('const BOOL videoPool =')} "
+          f"everPurgeable={diag_text.count('_everPurgeable')}", flush=True)
     source = source_view
     objc_dir = source / "objc/NativeAdrenoMetalV2"
     pm4_dir = source / "cpp/pm4-a740"
