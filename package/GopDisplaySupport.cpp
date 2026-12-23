@@ -481,6 +481,7 @@ TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
 int gUbwcMode;                  /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
 uint32_t gUbwcStaticCtrl = 0x40000036u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30)|(3<<4)|6 */
 bool gUbwcSysctlRegistered;
+thread_call_t gUbwcSysctlCall;
 struct sysctl_oid gUbwcModeOid;
 struct sysctl_oid gUbwcCtrlOid;
 volatile uint64_t gUbwcStats[9]; /* 0:dpuq_hit 1:dpuq_miss 2:pair_ok 3:pair_fail 4:unpair 5:ubwc_flips 6:lin_flips 7:err_cnt 8:last_err */
@@ -503,6 +504,35 @@ int ubwcCtrlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
     __atomic_store_n(&gUbwcStaticCtrl, val, __ATOMIC_RELAXED);
     return 0;
 }
+
+void ubwcRegisterSysctls(thread_call_param_t, thread_call_param_t)
+{
+    printf("TB710FU GopDisplay: ubwc sysctl register enter\n");
+    auto &m = gUbwcModeOid;
+    m.oid_parent = &sysctl__hw_children;
+    m.oid_number = OID_AUTO;
+    m.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    m.oid_name = "unixnu_dpu_ubwc_scanout";
+    m.oid_handler = ubwcModeSysctl;
+    m.oid_fmt = "I";
+    m.oid_descr = "SM8650 DPU UBWC 4.0 direct scanout (0=off, 1/2=on)";
+    m.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&m);
+
+    auto &c = gUbwcCtrlOid;
+    c.oid_parent = &sysctl__hw_children;
+    c.oid_number = OID_AUTO;
+    c.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    c.oid_name = "unixnu_dpu_ubwc_ctrl";
+    c.oid_handler = ubwcCtrlSysctl;
+    c.oid_fmt = "IU";
+    c.oid_descr = "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value";
+    c.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&c);
+    printf("TB710FU GopDisplay: ubwc sysctl registered mode=%d ctrl=%08x\n",
+           __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED));
+}
 }  // namespace
 
 extern "C" void tb710fu_dpu_ubwc_init(void)
@@ -520,30 +550,15 @@ extern "C" void tb710fu_dpu_ubwc_init(void)
         if (PE_parse_boot_argn("dpu-ubwc-ctrl", &argCtrl, sizeof(argCtrl)) && argCtrl) {
             __atomic_store_n(&gUbwcStaticCtrl, uint32_t(argCtrl), __ATOMIC_RELAXED);
         }
-        auto &m = gUbwcModeOid;
-        m.oid_parent = &sysctl__hw_children;
-        m.oid_number = OID_AUTO;
-        m.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-        m.oid_name = "unixnu_dpu_ubwc_scanout";
-        m.oid_handler = ubwcModeSysctl;
-        m.oid_fmt = "I";
-        m.oid_descr = "SM8650 DPU UBWC 4.0 direct scanout (0=off, 1/2=on)";
-        m.oid_version = SYSCTL_OID_VERSION;
-        sysctl_register_oid(&m);
-
-        auto &c = gUbwcCtrlOid;
-        c.oid_parent = &sysctl__hw_children;
-        c.oid_number = OID_AUTO;
-        c.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
-        c.oid_name = "unixnu_dpu_ubwc_ctrl";
-        c.oid_handler = ubwcCtrlSysctl;
-        c.oid_fmt = "IU";
-        c.oid_descr = "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value";
-        c.oid_version = SYSCTL_OID_VERSION;
-        sysctl_register_oid(&c);
-        printf("TB710FU GopDisplay: ubwc init mode=%d ctrl=%08x\n",
+        printf("TB710FU GopDisplay: ubwc init mode=%d ctrl=%08x (deferring sysctl)\n",
                __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED),
                __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED));
+        gUbwcSysctlCall = thread_call_allocate(ubwcRegisterSysctls, nullptr);
+        if (gUbwcSysctlCall) {
+            uint64_t deadline = 0;
+            clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(gUbwcSysctlCall, deadline);
+        }
     }
 }
 
