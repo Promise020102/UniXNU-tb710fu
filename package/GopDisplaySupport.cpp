@@ -24,6 +24,8 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <libkern/OSKextLib.h>
+#include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <vm/memory_types.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 extern "C" void clean_dcache64(addr64_t addr, unsigned count, int phys);
@@ -448,6 +450,251 @@ extern volatile uint32_t native_legacy_frame_lag[8];
 extern volatile uint64_t native_legacy_pipe_stats[8];
 extern volatile uint64_t native_legacy_fwait_stats[12];
 extern volatile uint64_t native_legacy_e1_stats[8];
+extern uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count);
+}
+
+/* ---- Q8: SM8650 DPU UBWC 4.0 Direct Scanout pairing & control --------------
+ * Userland NativeAdrenoMetal.bundle queries sysctl hw.unixnu_dpu_ubwc_scanout
+ * (0=off, 1/2=enable; cached 2s in userland), probes linear direct-scanout
+ * surfaces via NativeAdrenoMethodSetMetadata("DPUQ"), and binds a WC UBWC 4.0
+ * companion IOSurface via "UBWC" (comp_handle + pixelOffset/pixelPitch/flagPitch/
+ * totalBytes). Companions map into DPU SMMU slots 4..7 (kDpuSlots = 8) so slots
+ * 0..3 stay intact for linear fallback. */
+namespace {
+constexpr unsigned kUbwcSlots = 4;
+struct TbDpuUbwcSlot {
+    uint64_t linearFirstPa;
+    uint64_t compFirstPa;
+    uint64_t compMidPa;
+    uint64_t compLastPa;
+    uint32_t compIova;
+    uint32_t pixelOffset;
+    uint32_t pixelPitch;
+    uint32_t flagPitch;
+    uint32_t totalBytes;
+    bool valid;
+    bool paired;
+};
+
+IOLock *gUbwcLock;
+TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
+int gUbwcMode;                  /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
+uint32_t gUbwcStaticCtrl = 0x40000036u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30)|(3<<4)|6 */
+bool gUbwcSysctlRegistered;
+struct sysctl_oid gUbwcModeOid;
+struct sysctl_oid gUbwcCtrlOid;
+volatile uint64_t gUbwcStats[9]; /* 0:dpuq_hit 1:dpuq_miss 2:pair_ok 3:pair_fail 4:unpair 5:ubwc_flips 6:lin_flips 7:err_cnt 8:last_err */
+
+int ubwcModeSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    int val = __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    if (val < 0 || val > 2) return EINVAL;
+    __atomic_store_n(&gUbwcMode, val, __ATOMIC_RELAXED);
+    return 0;
+}
+
+int ubwcCtrlSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
+{
+    uint32_t val = __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED);
+    const int err = sysctl_handle_int(oid, &val, 0, req);
+    if (err || !req->newptr) return err;
+    __atomic_store_n(&gUbwcStaticCtrl, val, __ATOMIC_RELAXED);
+    return 0;
+}
+}  // namespace
+
+extern "C" void tb710fu_dpu_ubwc_init(void)
+{
+    if (!gUbwcLock) {
+        gUbwcLock = IOLockAlloc();
+    }
+    if (!gUbwcSysctlRegistered) {
+        gUbwcSysctlRegistered = true;
+        unsigned argMode = 0;
+        if (PE_parse_boot_argn("dpu-ubwc", &argMode, sizeof(argMode)) && argMode <= 2u) {
+            __atomic_store_n(&gUbwcMode, int(argMode), __ATOMIC_RELAXED);
+        }
+        unsigned argCtrl = 0;
+        if (PE_parse_boot_argn("dpu-ubwc-ctrl", &argCtrl, sizeof(argCtrl)) && argCtrl) {
+            __atomic_store_n(&gUbwcStaticCtrl, uint32_t(argCtrl), __ATOMIC_RELAXED);
+        }
+        auto &m = gUbwcModeOid;
+        m.oid_parent = &sysctl__hw_children;
+        m.oid_number = OID_AUTO;
+        m.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        m.oid_name = "unixnu_dpu_ubwc_scanout";
+        m.oid_handler = ubwcModeSysctl;
+        m.oid_fmt = "I";
+        m.oid_descr = "SM8650 DPU UBWC 4.0 direct scanout (0=off, 1/2=on)";
+        m.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&m);
+
+        auto &c = gUbwcCtrlOid;
+        c.oid_parent = &sysctl__hw_children;
+        c.oid_number = OID_AUTO;
+        c.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+        c.oid_name = "unixnu_dpu_ubwc_ctrl";
+        c.oid_handler = ubwcCtrlSysctl;
+        c.oid_fmt = "IU";
+        c.oid_descr = "SM8650 DPU SSPP_UBWC_STATIC_CTRL register value";
+        c.oid_version = SYSCTL_OID_VERSION;
+        sysctl_register_oid(&c);
+        printf("TB710FU GopDisplay: ubwc init mode=%d ctrl=%08x\n",
+               __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED),
+               __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED));
+    }
+}
+
+extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned slot, uint64_t linearFirstPa)
+{
+    if (slot >= kUbwcSlots) return;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    TbDpuUbwcSlot &s = gUbwcSlots[slot];
+    if (!linearFirstPa || s.linearFirstPa != linearFirstPa) {
+        s = {};
+        s.linearFirstPa = linearFirstPa;
+        s.valid = (linearFirstPa != 0);
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+}
+
+extern "C" bool tb710fu_dpu_has_direct_surface(uint64_t linearFirstPa)
+{
+    if (!linearFirstPa || __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) <= 0) {
+        return false;
+    }
+    bool found = false;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcSlots; ++i) {
+        if (gUbwcSlots[i].valid && gUbwcSlots[i].linearFirstPa == linearFirstPa) {
+            found = true;
+            break;
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    __atomic_fetch_add(&gUbwcStats[found ? 0 : 1], 1ull, __ATOMIC_RELAXED);
+    return found;
+}
+
+extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uint64_t *compPages,
+                                               unsigned compPageCount, uint32_t pixelOffset,
+                                               uint32_t pixelPitch, uint32_t flagPitch,
+                                               uint32_t totalBytes)
+{
+    if (__atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) <= 0 || !linearFirstPa ||
+        !compPages || !compPageCount || compPageCount > 8192u ||
+        !pixelPitch || !flagPitch || totalBytes <= pixelOffset ||
+        uint64_t(totalBytes) > uint64_t(compPageCount) * 4096ull) {
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return -1;
+    }
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    int found = -1;
+    for (unsigned i = 0; i < kUbwcSlots; ++i) {
+        if (gUbwcSlots[i].valid && gUbwcSlots[i].linearFirstPa == linearFirstPa) {
+            found = int(i);
+            break;
+        }
+    }
+    if (found < 0) {
+        if (gUbwcLock) IOLockUnlock(gUbwcLock);
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return -1;
+    }
+    TbDpuUbwcSlot &s = gUbwcSlots[found];
+    const uint64_t cFirst = compPages[0];
+    const uint64_t cMid = compPages[compPageCount / 2u];
+    const uint64_t cLast = compPages[compPageCount - 1u];
+    if (s.paired && s.compFirstPa == cFirst && s.compMidPa == cMid && s.compLastPa == cLast &&
+        s.pixelOffset == pixelOffset && s.pixelPitch == pixelPitch &&
+        s.flagPitch == flagPitch && s.totalBytes == totalBytes && s.compIova != 0) {
+        if (gUbwcLock) IOLockUnlock(gUbwcLock);
+        return 0;
+    }
+    /* Unpair temporarily while remapping companion slot 4 + found. */
+    s.paired = false;
+    s.compIova = 0;
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+
+    const uint32_t iova = native_ufs_dpu_map(4u + unsigned(found), compPages, compPageCount);
+    if (!iova) {
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return -1;
+    }
+
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    int rc = -1;
+    if (gUbwcSlots[found].valid && gUbwcSlots[found].linearFirstPa == linearFirstPa) {
+        TbDpuUbwcSlot &dst = gUbwcSlots[found];
+        dst.compFirstPa = cFirst;
+        dst.compMidPa = cMid;
+        dst.compLastPa = cLast;
+        dst.compIova = iova;
+        dst.pixelOffset = pixelOffset;
+        dst.pixelPitch = pixelPitch;
+        dst.flagPitch = flagPitch;
+        dst.totalBytes = totalBytes;
+        dst.paired = true;
+        rc = 0;
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    __atomic_fetch_add(&gUbwcStats[rc == 0 ? 2 : 3], 1ull, __ATOMIC_RELAXED);
+    return rc;
+}
+
+extern "C" void tb710fu_dpu_unpair_ubwc_companion(uint64_t compFirstPa)
+{
+    if (!compFirstPa) return;
+    unsigned cleared = 0;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcSlots; ++i) {
+        if (gUbwcSlots[i].paired && gUbwcSlots[i].compFirstPa == compFirstPa) {
+            gUbwcSlots[i].paired = false;
+            gUbwcSlots[i].compIova = 0;
+            gUbwcSlots[i].compFirstPa = 0;
+            ++cleared;
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (cleared) __atomic_fetch_add(&gUbwcStats[4], uint64_t(cleared), __ATOMIC_RELAXED);
+}
+
+extern "C" bool tb710fu_dpu_ubwc_get_slot(unsigned slot, uint32_t *compIova, uint32_t *pixelOffset,
+                                          uint32_t *pixelPitch, uint32_t *flagPitch,
+                                          uint64_t *compFirstPa, uint64_t *compMidPa, uint64_t *compLastPa)
+{
+    if (slot >= kUbwcSlots || __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) <= 0) return false;
+    bool ok = false;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    const TbDpuUbwcSlot &s = gUbwcSlots[slot];
+    if (s.valid && s.paired && s.compIova != 0) {
+        if (compIova) *compIova = s.compIova;
+        if (pixelOffset) *pixelOffset = s.pixelOffset;
+        if (pixelPitch) *pixelPitch = s.pixelPitch;
+        if (flagPitch) *flagPitch = s.flagPitch;
+        if (compFirstPa) *compFirstPa = s.compFirstPa;
+        if (compMidPa) *compMidPa = s.compMidPa;
+        if (compLastPa) *compLastPa = s.compLastPa;
+        ok = true;
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    return ok;
+}
+
+extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void)
+{
+    return __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED);
+}
+
+extern "C" void tb710fu_dpu_ubwc_note_flip(bool ubwc, uint32_t errStatus)
+{
+    __atomic_fetch_add(&gUbwcStats[ubwc ? 5 : 6], 1ull, __ATOMIC_RELAXED);
+    if (errStatus) {
+        __atomic_fetch_add(&gUbwcStats[7], 1ull, __ATOMIC_RELAXED);
+        __atomic_store_n(&gUbwcStats[8], uint64_t(errStatus), __ATOMIC_RELAXED);
+    }
 }
 
 extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k, unsigned count)
@@ -2118,6 +2365,14 @@ extern "C" void tb710fu_gop_display_report(void)
            (unsigned long long)native_legacy_e1_stats[2], (unsigned long long)native_legacy_e1_stats[3],
            (unsigned long long)native_legacy_e1_stats[4], (unsigned long long)native_legacy_e1_stats[5],
            (unsigned long long)native_legacy_e1_stats[6], (unsigned long long)native_legacy_e1_stats[7]);
+    printf("TB710FU GopDisplay: ubwc mode=%d ctrl=%08x dpuq=%llu/%llu pair=%llu/%llu unpair=%llu flips=%llu/%llu err=%llu(%08llx)\n",
+           __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED),
+           __atomic_load_n(&gUbwcStaticCtrl, __ATOMIC_RELAXED),
+           (unsigned long long)gUbwcStats[0], (unsigned long long)gUbwcStats[1],
+           (unsigned long long)gUbwcStats[2], (unsigned long long)gUbwcStats[3],
+           (unsigned long long)gUbwcStats[4], (unsigned long long)gUbwcStats[5],
+           (unsigned long long)gUbwcStats[6], (unsigned long long)gUbwcStats[7],
+           (unsigned long long)gUbwcStats[8]);
     /* Whether prepare_scanout() is actually pacing the copy. counters holds the two INTF frame
      * values it last saw: if they never differ, the window it reads is not the one this display
      * advances, and the wait has switched itself off (disabled=1). */
