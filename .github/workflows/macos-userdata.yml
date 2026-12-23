@@ -180,6 +180,9 @@ jobs:
           # ramdisk behind /System/Volumes/Data. Without it launchd starts and
           # restarts. The limit is the payload FAT's spare space, measured at
           # 5,752,320 bytes: mcopy never grows that filesystem.
+          # macOS runners use bash 3.2: with `set -u`, expanding an empty
+          # array as "${EXTRA_ARGS[@]}" raises "unbound variable". Guarded
+          # expansion keeps it portable across bash 3.2 and 4.4+.
           EXTRA_ARGS=()
           if [ "${{ inputs.auto_login }}" = "true" ]; then
             EXTRA_ARGS+=(--auto-login)
@@ -187,7 +190,7 @@ jobs:
           python3 tools/ci_userdata.py seed \
             --data-gib "${DATA_GIB:-120}" \
             --data-user "${{ inputs.data_user }}" \
-            "${EXTRA_ARGS[@]}" \
+            ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
             --volume-uuid "A7B710F0-8650-4D27-9A01-26C5035F0001" \
             --data-seed-max-bytes 0
       - name: Collect seed evidence
