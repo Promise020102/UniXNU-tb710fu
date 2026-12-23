@@ -210,6 +210,23 @@ uint32_t gGovMeanBusy[kDomains];
 volatile uint32_t gFrameWindows = 0;
 volatile uint32_t gCurBusyPm[kDomains];
 
+// Event-driven sched_perfcontrol (CLPC-lite) state — lock-free & interrupt-safe.
+unsigned gPerfCtlEnabled = 1;
+unsigned gPerfCtlRegistered = 0;
+uint32_t gPerfDomainReady[kDomains] = {};
+uint32_t gCurLevelIdx[kDomains] = {};
+uint32_t gPerfCapLevel[kDomains] = {};
+uint32_t gPerfWiLevel[kDomains] = {};
+uint32_t gPerfUiLevel[kDomains] = {};
+uint32_t gPerfInLevel[kDomains] = {};
+uint32_t gScreenOffCached = 0;
+uint64_t gWiActiveEnd = 0;
+uint64_t gWiMaxHoldAbs = 0;
+uint64_t gPerfCswCount = 0;
+uint64_t gPerfWiNotifyCount = 0;
+uint64_t gPerfWiCtlCount = 0;
+uint32_t gPerfFastUps[kDomains] = {};
+
 inline uint32_t rd32(uintptr_t base, uint32_t reg) {
     return *reinterpret_cast<volatile uint32_t *>(base + reg);
 }
@@ -620,8 +637,100 @@ void setDomainLevel(unsigned d, unsigned at) {
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");
-    w.voted = static_cast<int>(level);
-    w.votedKHz = gLevels[d].khz[at];
+    __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
+    __atomic_store_n(&w.votedKHz, gLevels[d].khz[at], __ATOMIC_RELAXED);
+    __atomic_store_n(&gCurLevelIdx[d], at, __ATOMIC_RELEASE);
+}
+
+void updateWiActiveEnd(uint64_t deadline) {
+    const uint64_t now = mach_absolute_time();
+    if (deadline <= now) return;
+    const uint64_t maxEnd = now + gWiMaxHoldAbs;
+    const uint64_t target = (deadline < maxEnd) ? deadline : maxEnd;
+    uint64_t cur = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
+    while (target > cur) {
+        if (__atomic_compare_exchange_n(&gWiActiveEnd, &cur, target, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
+    __atomic_fetch_add(&gPerfWiNotifyCount, 1ull, __ATOMIC_RELAXED);
+    if (!wi) return;
+    updateWiActiveEnd(wi->deadline);
+}
+
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t inst) {
+    __atomic_fetch_add(&gPerfWiCtlCount, 1ull, __ATOMIC_RELAXED);
+    if (!inst) return;
+    if (inst->ctl == WORK_INTERVAL_START || inst->ctl == WORK_INTERVAL_UPDATE) {
+        updateWiActiveEnd(inst->deadline);
+    }
+}
+
+void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
+                struct perfcontrol_thread_data *,
+                struct perfcontrol_thread_data *oncore,
+                struct perfcontrol_cpu_counters *,
+                uint64_t *) {
+    __atomic_fetch_add(&gPerfCswCount, 1ull, __ATOMIC_RELAXED);
+    if (cpu_id >= kCpus || !oncore) return;
+    if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    const unsigned d = gCpuDomain[cpu_id];
+    if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
+
+    const perfcontrol_class_t cls = oncore->perfctl_class;
+    uint32_t want = 0;
+    if (cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
+        cls == PERFCONTROL_CLASS_ABOVEUI) {
+        const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
+        const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
+        want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
+    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
+        want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
+    } else {
+        return;
+    }
+
+    const uint32_t cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
+    if (want > cap) want = cap;
+    const Levels &l = gLevels[d];
+    if (want >= l.count) return;
+
+    uint32_t curAt = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
+    while (want > curAt) {
+        if (__atomic_compare_exchange_n(&gCurLevelIdx[d], &curAt, want, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            Window &w = gDomain[d];
+            const uint32_t level = l.index[want];
+            wr32Relaxed(w.va, kRegPerfState, level);
+            if (w.dcvsCtrl & 1) {
+                for (unsigned c = 1; c < kDomainHwSlots[d]; ++c) {
+                    wr32Relaxed(w.va, kRegPerfState + c * 4, level);
+                }
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
+            __atomic_store_n(&w.votedKHz, l.khz[want], __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+}
+
+void registerPerfControl() {
+    PE_parse_boot_argn("tb710fu-perfctl", &gPerfCtlEnabled, sizeof(gPerfCtlEnabled));
+    if (!gPerfCtlEnabled) return;
+    nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
+    static struct sched_perfcontrol_callbacks cbs = {};
+    cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
+    cbs.work_interval_notify = perfctlWorkIntervalNotify;
+    cbs.csw = perfctlCsw;
+    cbs.work_interval_ctl = perfctlWorkIntervalCtl;
+    sched_perfcontrol_register_callbacks(&cbs, 0);
+    __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
 }
 
 void setL3Level(unsigned at) {
@@ -664,6 +773,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t peerMaxAge = 0;
     nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
+    registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = mach_absolute_time();
@@ -728,6 +838,7 @@ void governorThread(void *, wait_result_t) {
                                     : (fastPoll ? 6u : policy.idleCpuMs);
         tb710fu_governor_wait(waitMs, lastT);
         const bool screenOff = tb710fu_backlight_is_off();
+        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -766,8 +877,10 @@ void governorThread(void *, wait_result_t) {
         const bool interacting = (t < highFpsEnd) || touchBoost;
         const bool warming = startup.update(mode, !screenOff, interacting, ns);
         const auto &framePolicy = warming ? TbPower::policies[TbPower::Performance] : policy;
+        const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
+        const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
         const bool highFps = interacting || warming;
-        const bool framing = (t < frameEnd) || highFps;
+        const bool framing = (t < frameEnd) || highFps || wiFraming;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
@@ -815,7 +928,17 @@ void governorThread(void *, wait_result_t) {
                 cur[d] = l.count - 1;
                 setDomainLevel(d, cur[d]);
                 ready[d] = true;
+                __atomic_store_n(&gPerfCapLevel[d], l.count - 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfWiLevel[d], (l.count - 1) * 85u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 50u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
                 newlyReady |= deferred & (1u << d);
+            }
+            const uint32_t fastIdx = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_ACQUIRE);
+            if (fastIdx > cur[d] && fastIdx < l.count) {
+                cur[d] = fastIdx;
+                down[d] = 0;
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];
 
@@ -857,6 +980,9 @@ void governorThread(void *, wait_result_t) {
             uint32_t cap = thermalCapKHz ? thermalCapKHz[d] : l.khz[l.count - 1];
             if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
+            unsigned capIdx = l.count - 1;
+            while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
+            __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
             while (want > 0 && l.khz[want] > cap) --want;
             if (want > cur[d]) {
                 cur[d] = want;
@@ -1191,6 +1317,15 @@ extern "C" void tb710fu_cpufreq_report(void) {
     printf("TB710FU cpufreq: llcc_cpuss stage=%u v=%08x b=%u cfg=%08x ways=%08x before=%08x after=%08x\n",
            gLlccCpuss.stage, gLlccCpuss.version, gLlccCpuss.banks,
            gLlccCpuss.config, gLlccCpuss.ways, gLlccCpuss.before, gLlccCpuss.after);
+    printf("TB710FU cpufreq: perfctl=%u csw=%llu wi_notify=%llu wi_ctl=%llu fast_up=%u/%u/%u/%u\n",
+           __atomic_load_n(&gPerfCtlRegistered, __ATOMIC_RELAXED),
+           static_cast<unsigned long long>(__atomic_load_n(&gPerfCswCount, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(__atomic_load_n(&gPerfWiNotifyCount, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(__atomic_load_n(&gPerfWiCtlCount, __ATOMIC_RELAXED)),
+           __atomic_load_n(&gPerfFastUps[0], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[1], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[2], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED));
     if (windowNs) {
         printf("TB710FU cpufreq: window_ms=%llu mean_vote_mhz=%u/%u/%u/%u "
                "mean_peak_core_busy_pct=%u/%u/%u/%u vote_changes=%u/%u/%u/%u\n",
