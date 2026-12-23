@@ -478,7 +478,7 @@ struct TbDpuUbwcSlot {
 
 IOLock *gUbwcLock;
 TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
-int gUbwcMode;                  /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
+int gUbwcMode = 2;              /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
 uint32_t gUbwcStaticCtrl = 0x40000136u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30)|BIT(8)|(3<<4)|6 */
 bool gUbwcInitialized;
 volatile uint64_t gUbwcStats[9]; /* 0:dpuq_hit 1:dpuq_miss 2:pair_ok 3:pair_fail 4:unpair 5:ubwc_flips 6:lin_flips 7:err_cnt 8:last_err */

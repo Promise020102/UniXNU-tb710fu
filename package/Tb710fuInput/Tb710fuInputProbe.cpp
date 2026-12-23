@@ -1391,6 +1391,22 @@ void pointer_submit(int down, uint16_t x, uint16_t y)
     __atomic_add_fetch(&gPointerReports, 1u, __ATOMIC_RELAXED);
 }
 
+static volatile uint64_t gTouchLastMach = 0;
+
+extern "C" uint64_t tb710fu_touch_last_mach(void)
+{
+    return __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
+}
+
+static inline void note_hid_interaction(void)
+{
+    const uint64_t now = mach_absolute_time();
+    const uint64_t prev = __atomic_exchange_n(&gTouchLastMach, now, __ATOMIC_RELAXED);
+    uint64_t gapNs = 0;
+    if (prev && now > prev) absolutetime_to_nanoseconds(now - prev, &gapNs);
+    if (!prev || gapNs > 120000000ull) tb710fu_interaction_started(now);
+}
+
 void pen_submit(int in_range, int tip, int barrel1, int barrel2,
                 uint16_t x, uint16_t y, uint16_t pressure,
                 int8_t tilt_x, int8_t tilt_y)
@@ -1410,7 +1426,10 @@ void pen_submit(int in_range, int tip, int barrel1, int barrel2,
     }
     memcpy(gLastPen, report, length);
     gPenReportSent = true;
-    if (in_range) __atomic_add_fetch(&gPenFrames, 1u, __ATOMIC_RELAXED);
+    if (in_range) {
+        __atomic_add_fetch(&gPenFrames, 1u, __ATOMIC_RELAXED);
+        note_hid_interaction();
+    }
 }
 
 void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
@@ -1418,6 +1437,7 @@ void pogo_mouse_submit(uint8_t buttons, int8_t dx, int8_t dy, int8_t wheel)
     uint8_t report[TB710FU_HID_POGO_MOUSE_BYTES];
     if (!gPogoMouseReport || !gPogoMouseVtableReady || !gPogoMouseDevice) return;
     if (tb710fu_hid_pogo_mouse_report(buttons, dx, dy, wheel, report, sizeof(report)) == 0u) return;
+    note_hid_interaction();
     (void)submit_report(gPogoMouseDevice, gBuf->pogoMouseVtable, gPogoMouseReport, report, sizeof(report));
 }
 
@@ -1426,6 +1446,7 @@ IOLock *gKeyboardLock = nullptr;
 void pogo_keyboard_submit(const uint8_t report[8])
 {
     if (!gKeyboardDevice || !gKeyboardVtableReady || !gKeyboardReport || !report) return;
+    note_hid_interaction();
     IOLock *lock = __atomic_load_n(&gKeyboardLock, __ATOMIC_ACQUIRE);
     if (!lock) {
         IOLock *fresh = IOLockAlloc();
@@ -1569,17 +1590,11 @@ void touch_submit(const struct tb710fu_track_point *points, int count)
     gTouchReportSent = true;
 }
 
-static volatile uint64_t gTouchLastMach = 0;
-
-extern "C" uint64_t tb710fu_touch_last_mach(void)
-{
-    return __atomic_load_n(&gTouchLastMach, __ATOMIC_RELAXED);
-}
-
 void trackpad_submit(uint8_t buttons, int16_t dx, int16_t dy, int8_t scrollV, int8_t scrollH)
 {
     uint8_t report[opd2515_touch::kTrackpadReportLen];
     if (!gTrackpadReport || !gTrackpadVtableReady || !gTrackpadDevice || !gBuf) return;
+    note_hid_interaction();
     opd2515_touch::encodeTrackpadReport((uint8_t)(buttons & 0x07u), dx, dy, scrollV, scrollH, report);
     (void)submit_report(gTrackpadDevice, gBuf->trackpadVtable, gTrackpadReport, report, sizeof(report));
 }
