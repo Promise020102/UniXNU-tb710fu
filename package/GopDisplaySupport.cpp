@@ -478,8 +478,8 @@ struct TbDpuUbwcSlot {
 
 IOLock *gUbwcLock;
 TbDpuUbwcSlot gUbwcSlots[kUbwcSlots];
-int gUbwcMode = 0;              /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
-uint32_t gUbwcStaticCtrl = 0x40000136u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30)|BIT(8)|(3<<4)|6 */
+int gUbwcMode = 2;              /* 0=off, 1/2=on (boot-arg dpu-ubwc or sysctl) */
+uint32_t gUbwcStaticCtrl = 0x40000000u; /* SM8650 DPU 10.0 UBWC 4.0 RGB: BIT(30) per Linux dpu_hw_sspp.c */
 bool gUbwcInitialized;
 volatile uint64_t gUbwcStats[9]; /* 0:dpuq_hit 1:dpuq_miss 2:pair_ok 3:pair_fail 4:unpair 5:ubwc_flips 6:lin_flips 7:err_cnt 8:last_err */
 
@@ -568,6 +568,8 @@ extern "C" bool tb710fu_dpu_has_direct_surface(uint64_t linearFirstPa)
     return found;
 }
 
+extern "C" bool native_legacy_pages_uncached(const uint64_t *pages4k, unsigned count);
+
 extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uint64_t *compPages,
                                                unsigned compPageCount, uint32_t pixelOffset,
                                                uint32_t pixelPitch, uint32_t flagPitch,
@@ -607,6 +609,21 @@ extern "C" int tb710fu_dpu_pair_ubwc_companion(uint64_t linearFirstPa, const uin
     s.paired = false;
     s.compIova = 0;
     if (gUbwcLock) IOLockUnlock(gUbwcLock);
+
+    /* Ensure newly created UBWC4 companion pages have no dirty CPU cache lines
+     * before DPU's non-cacheable SMMU reads them (kIOMapWriteCombineCache is
+     * normally uncached, so this fast-paths unless any page is still cached). */
+    if (!native_legacy_pages_uncached(compPages, compPageCount)) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned i = 0; i < compPageCount; ++i) {
+            const uint64_t pa = compPages[i] & ~0xfffull;
+            if (pmap_valid_address(pa)) {
+                const vm_offset_t kv = phystokv(pa);
+                if (kv) clean_dcache64(static_cast<addr64_t>(kv), 4096u, 0);
+            }
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
 
     const uint32_t iova = native_ufs_dpu_map(4u + unsigned(found), compPages, compPageCount);
     if (!iova) {
