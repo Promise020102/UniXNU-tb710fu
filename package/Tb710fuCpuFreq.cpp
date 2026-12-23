@@ -878,6 +878,17 @@ void initEnabledWindows(bool applyStaticVote) {
     }
 }
 
+static inline uint32_t computeCpuThermalTaperPm(int cpuTemp, int warmTemp, int hotTemp) {
+    // Smooth linear thermal taper matching GPU DCVS style: ramp from 0% at
+    // (warmTemp - 4.0C) to 100% at hotTemp so CPU frequency steps down across
+    // EPSS OPP levels instead of hitting a sudden two-step cliff.
+    const int taperStart = warmTemp - 40;
+    const int taperEnd = (hotTemp > taperStart + 10) ? hotTemp : (taperStart + 10);
+    if (cpuTemp <= taperStart) return 0u;
+    if (cpuTemp >= taperEnd) return 1000u;
+    return static_cast<uint32_t>((cpuTemp - taperStart) * 1000 / (taperEnd - taperStart));
+}
+
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
     unsigned peerEnabled = 1;
@@ -1021,17 +1032,14 @@ void governorThread(void *, wait_result_t) {
                                mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
         const int cpuTemp = readCpuTsensDeciC();
         const auto &thermalPol = TbPower::thermalPolicy(mode);
-        // Mode-aware SM8650 thermal envelope (Saver: 82/87C, Balanced: 88/92C,
-        // Performance: 89/93C) driven by CPU TSENS (tsens0+tsens1), decoupled from GPU die temp.
-        static constexpr uint32_t kWarmCapKHz[kDomains] = {
-            1900800u, 2649600u, 2956800u, 2649600u
-        };
+        // Mode-aware SM8650 smooth linear thermal envelope driven by CPU TSENS
+        // (tsens0+tsens1), decoupled from GPU die temp:
+        // Saver: 78..87C, Balanced: 84..92C, Performance: 85..93C.
         static constexpr uint32_t kHotCapKHz[kDomains] = {
             1689600u, 2323200u, 2553600u, 2323200u
         };
-        const uint32_t *thermalCapKHz = (cpuTemp >= thermalPol.cpuHotTemp)
-                                            ? kHotCapKHz
-                                            : ((cpuTemp >= thermalPol.cpuWarmTemp) ? kWarmCapKHz : nullptr);
+        const uint32_t thermalTaperPm =
+            computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
         const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
         unsigned newlyReady = 0;
         IOLockLock(gLock);
@@ -1092,14 +1100,19 @@ void governorThread(void *, wait_result_t) {
             // higher floor. Only consider CPU demand outside those windows.
             const unsigned peerFloor = activity[d].update(
                 mode, d, busy[d], peerReady,
-                !screenOff, thermalCapKHz || cpuTemp <= 0);
+                !screenOff, thermalTaperPm > 0u || cpuTemp <= 0);
             if (d > 0 && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
                 while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
             static constexpr uint32_t kScreenOffCapKHz[kDomains] = {
                 1152000u, 1152000u, 1152000u, 1152000u
             };
-            uint32_t cap = thermalCapKHz ? thermalCapKHz[d] : l.khz[l.count - 1];
+            const uint32_t maxKHz = l.khz[l.count - 1];
+            uint32_t cap = maxKHz;
+            if (thermalTaperPm > 0u && maxKHz > kHotCapKHz[d]) {
+                cap = maxKHz - static_cast<uint32_t>(
+                                   static_cast<uint64_t>(maxKHz - kHotCapKHz[d]) * thermalTaperPm / 1000u);
+            }
             if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
             if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
             unsigned capIdx = l.count - 1;
@@ -1206,7 +1219,7 @@ void governorThread(void *, wait_result_t) {
                     const unsigned offL3 = (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
                 }
-                if (cpuTemp >= 900) {
+                if (thermalTaperPm >= 750u) {
                     const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
                 }
@@ -1293,7 +1306,7 @@ void governorThread(void *, wait_result_t) {
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (screenOff && wantDdr > 2u) wantDdr = 2u;
-                if (cpuTemp >= 910 && wantDdr > 8u) {
+                if (thermalTaperPm >= 875u && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
@@ -1432,9 +1445,10 @@ extern "C" void tb710fu_cpufreq_start(void) {
 extern "C" void tb710fu_cpufreq_report(void) {
     const int cpuTemp = readCpuTsensDeciC();
     const auto &tpol = TbPower::thermalPolicy(tb710fu_power_mode());
-    const unsigned tcap = (cpuTemp >= tpol.cpuHotTemp) ? 2u : ((cpuTemp >= tpol.cpuWarmTemp) ? 1u : 0u);
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
-           gMode, gStage, gFrameMs, gFramePct, tcap,
+    const uint32_t taperPm = computeCpuThermalTaperPm(cpuTemp, tpol.cpuWarmTemp, tpol.cpuHotTemp);
+    const unsigned tcap = (taperPm >= 1000u) ? 2u : ((taperPm > 0u) ? 1u : 0u);
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
+           gMode, gStage, gFrameMs, gFramePct, tcap, taperPm / 10u,
            cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
