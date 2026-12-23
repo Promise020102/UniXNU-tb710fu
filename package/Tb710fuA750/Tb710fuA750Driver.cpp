@@ -59,6 +59,8 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) __attribute__((weak));
+
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern int get_preemption_level(void);
@@ -948,7 +950,7 @@ int stageGmuFirmwareAndHfi()
              res.ao_fault_status, res.cm3_fault_status, res.poll_reads);
     if (st != ShengGmuSuccess) return -5;
 
-    // Gen7 HFI 2.6.1 startup sequence (msg 15 versioned perf table -> BW -> CoreStart -> Start)
+    // Gen7 HFI 2.6.1 startup sequence (msg 15 versioned perf table -> BW -> ACD -> CoreStart -> Start)
     uint32_t ver = 0;
     if (!hfiHealthy() || hfiCoreRead32(REG_GMU_CM3_DTCM_START + 0xffcu, ver) || ver != 0x20060001u) {
         snprintf(gRepHfi, sizeof(gRepHfi), "fail dtcm-hfi-ver=%08x", ver);
@@ -977,6 +979,15 @@ int stageGmuFirmwareAndHfi()
     uint32_t speedBinEnable = 1u;
     PE_parse_boot_argn("gpu-speedbin", &speedBinEnable, sizeof(speedBinEnable));
     votes.max_opps = (speedBin == 0u && speedBinEnable == 1u) ? 15u : 13u;
+    uint32_t stockDvfs = 0;
+    const bool useStockDvfs = PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) && stockDvfs == 1u;
+    uint32_t acdEnable = 1u;
+    PE_parse_boot_argn("gpu-acd", &acdEnable, sizeof(acdEnable));
+    int acdQmpRc = -99;
+    if (useStockDvfs && acdEnable == 1u && tb710fu_aoss_qmp_send) {
+        acdQmpRc = tb710fu_aoss_qmp_send("{class: gpu, res: acd, val: 1}", 3000u);
+        if (acdQmpRc == 0) votes.enable_acd = 1u;
+    }
     const ShengGmuDbStatus dbSt = ShengGmuCommandDbInputs(dbCopy, SHENG_GMU_COMMAND_DB_BYTES, 1u, &votes);
     AdrenoHfiStartupConfig hfiCfg{};
     AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
@@ -992,10 +1003,14 @@ int stageGmuFirmwareAndHfi()
     }
     gGpuActiveOpps = hfiCfg.gpu_count;
 
-    uint32_t stockDvfs = 0;
-    if (!PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) || stockDvfs != 1u) {
+    if (!useStockDvfs) {
         hfiCfg.gpu_count = 5u; // Off + 4 conservative startup levels (231..422 MHz)
         memset(&hfiCfg.gpu[5], 0, sizeof(hfiCfg.gpu) - 5u * sizeof(hfiCfg.gpu[0]));
+        hfiCfg.acd_enable_mask = 0u;
+        hfiCfg.acd_count = 0u;
+        hfiCfg.acd_version = 0u;
+        hfiCfg.acd_stride = 0u;
+        memset(hfiCfg.acd_data, 0, sizeof(hfiCfg.acd_data));
     }
     uint32_t payload[160] = {};
     size_t n = 0;
@@ -1018,9 +1033,16 @@ int stageGmuFirmwareAndHfi()
     unsigned ackMask = 0;
     AdrenoHfiStatus x = hfiExchange(15u, payload, n, hdr, err);
     if (x == AdrenoHfiSuccess) ackMask |= 1u << 1;
-    const AdrenoHfiStartupStage nextStages[] = {AdrenoHfiStageBandwidth, AdrenoHfiStageCoreStart, AdrenoHfiStageStart};
+    const AdrenoHfiStartupStage nextStages[] = {
+        AdrenoHfiStageBandwidth,
+        AdrenoHfiStageAcdEnable,
+        AdrenoHfiStageAcdTable,
+        AdrenoHfiStageCoreStart,
+        AdrenoHfiStageStart
+    };
     for (const auto stage : nextStages) {
         if (x != AdrenoHfiSuccess) break;
+        if ((stage == AdrenoHfiStageAcdEnable || stage == AdrenoHfiStageAcdTable) && !hfiCfg.acd_enable_mask) continue;
         uint32_t msgId = 0;
         if (AdrenoHfiStartupEncode(&hfiCfg, stage, &msgId, payload, 160, &n) != AdrenoHfiStartupSuccess) {
             x = AdrenoHfiInvalid;
@@ -1030,8 +1052,9 @@ int stageGmuFirmwareAndHfi()
         if (x == AdrenoHfiSuccess) ackMask |= 1u << static_cast<unsigned>(stage);
     }
     if (x == AdrenoHfiSuccess && !hfiHealthy()) x = AdrenoHfiWaitError;
-    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u bin=%u",
-             x, ackMask, ver, hdr, err, hfiCfg.gpu_count, gGpuSpeedBin);
+    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u bin=%u acd=%u/%04x qmp=%d",
+             x, ackMask, ver, hdr, err, hfiCfg.gpu_count, gGpuSpeedBin,
+             hfiCfg.acd_count, hfiCfg.acd_enable_mask, acdQmpRc);
     if (x != AdrenoHfiSuccess) {
         gGmuDevice.poisoned = 1u;
         gGmuDevice.hfi.poisoned = 1u;
