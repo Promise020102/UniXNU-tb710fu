@@ -1,15 +1,16 @@
-Subject: [TB710FU] Lower CopyBuf CP_MEMCPY floor to 32B for small-copy coalescing
-
-Origin-Commit: local-pl287-v7
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index c8c699f..f730e13 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -3541,7 +3541,20 @@
+@@ -3555,16 +3555,29 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     static const bool sDisableBlitCoalesce = []() {
+         const char *v = getenv("NATIVE_METAL_DISABLE_BLIT_COALESCE");
+         return v && v[0] && v[0] != '0';
+     }();
      static const bool sDisableCpMemcpy = []() {
          const char *v = getenv("NATIVE_METAL_DISABLE_CP_MEMCPY");
          return v && v[0] && v[0] != '0';
-+    }();
+     }();
 +    static const uint64_t sCpMemcpyMinBytes = []() -> uint64_t {
 +        const char *v = getenv("NATIVE_METAL_CP_MEMCPY_MIN_BYTES");
 +        if (v && v[0]) {
@@ -21,12 +22,22 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +        // Match B2T/T2B CP_MEMCPY's hardware-proven 8-dword (32B) floor so 48B uniform/staging
 +        // buffer copies coalesce into a single CP_MEMCPY burst instead of per-copy CP_MEM_TO_MEM.
 +        return 32ULL;
-     }();
++    }();
 +    const uint64_t cp_memcpy_min_dwords = sCpMemcpyMinBytes / 4ULL;
      static const bool sDisableA2dCopyBuf = []() {
          const char *v = getenv("NATIVE_METAL_DISABLE_A2D_COPY_BUF");
          return v && v[0] && v[0] != '0';
-@@ -3607,7 +3620,7 @@
+     }();
+     static const bool sDisableB2tUnalignedA2d = []() {
+         const char *v = getenv("NATIVE_METAL_DISABLE_B2T_UNALIGNED_A2D");
+         return v && v[0] && v[0] != '0';
+     }();
+@@ -3620,17 +3633,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         return plan_b2t_t2b_a2d(c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE, cp, hw_fmt, sw, ifmt, bpp,
+                                 sDisableB2tUnalignedA2d, sB2tUnalignedA2dMinBytes, plan);
+     };
+     auto is_cp_memcpy_blit_rec = [&](const NmCommandRecord &c) -> bool {
+         if (sDisableCpMemcpy) return false;
          if (c.opcode == NM_CMD_BLIT_COPY_BUFFER) {
              if (is_a2d_copy_buf_rec(c)) return false;
              const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
@@ -35,7 +46,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              return (d >= s + sz) || (s >= d + sz);
          }
          if (c.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE ||
-@@ -9295,7 +9308,7 @@
+             c.opcode == NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER) {
+             if (is_b2t_a2d_rec(c)) return false;
+             if (c.payload_bytes < sizeof(NmBufferTextureCopyPayload)) return false;
+             NmBufferTextureCopyPayload cp{};
+             std::memcpy(&cp, batch_bytes + hdr.payload_offset + c.payload_offset, sizeof(cp));
+@@ -9298,17 +9311,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                      ? writer.emit_a740_barrier(true, true, true)
+                                      : writer.emit_a740_barrier_ex(true, true, true, NM_STAGE_BLIT, 0u, 0u);
+                             if (st != NM_EMIT_OK) return st;
+                         }
+                     }
                      break;
                  }
  
@@ -44,7 +65,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                      if (log_blit_stats) {
                          const uint64_t n = g_cb_cp_n.fetch_add(1u, std::memory_order_relaxed) + 1u;
                          const uint64_t b = g_cb_cp_b.fetch_add(size_bytes, std::memory_order_relaxed) + size_bytes;
-@@ -9318,7 +9331,7 @@
+                         if ((src_va & 63u) != (dst_va & 63u) && size_bytes >= 4096u) {
+                             g_cb_unaligned_b.fetch_add(size_bytes, std::memory_order_relaxed);
+                         }
+                         if (n <= 5u || (n % 500u) == 0u) {
+                             fprintf(stderr, "[NM-BLIT] CopyBuf CP: n=%llu total_mb=%.1f (unaligned_mb=%.1f) | A2D: n=%llu mb=%.1f\n",
+@@ -9321,30 +9334,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // Flush prior shader/A2D/CP writes to DRAM before the first CP_MEMCPY in a run
+                     // (consecutive non-barriered CopyBuf/B2T/T2B CP blits are guaranteed hazard-free by metal-plan).
+                     auto is_legacy_cp_copy_buf = [&](const NmCommandRecord &c) -> bool {
+                         if (c.opcode != NM_CMD_BLIT_COPY_BUFFER || is_a2d_copy_buf_cmd(c) ||
+                             is_unaligned_byte_copy_cmd(c)) {
                              return false;
                          }
                          const uint64_t s = c.inline_args[0], d = c.inline_args[1], sz = c.inline_args[2];
@@ -53,7 +84,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                          return (d >= s + sz) || (s >= d + sz);
                      };
                      const bool prev_is_cp_copy = sDisableBlitCoalesce
-@@ -9327,11 +9340,13 @@
+                         ? ((ci > 0u) && is_legacy_cp_copy_buf(commands[ci - 1u]))
+                         : prev_in_cp_memcpy_run(ci);
                      const bool next_is_cp_copy = sDisableBlitCoalesce
                          ? ((ci + 1u < hdr.command_count) && is_legacy_cp_copy_buf(commands[ci + 1u]))
                          : next_in_cp_memcpy_run(ci);
@@ -67,7 +99,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                          if (sDisableBlitCoalesce) {
                              st = writer.emit_pkt7(CP_WAIT_FOR_IDLE, nullptr, 0);
                              if (st != NM_EMIT_OK) return st;
-@@ -9351,9 +9366,10 @@
+                             st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+                             if (st != NM_EMIT_OK) return st;
+                         } else {
+                             st = writer.emit_a740_cp_blit_pre_sync();
+                             if (st != NM_EMIT_OK) return st;
+@@ -9354,19 +9369,20 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     // instead of millions of per-qword CP_MEM_TO_MEM packets!
+                     uint64_t copied_dwords = 0;
+                     while (copied_dwords < total_dwords) {
+                         const uint32_t chunk_dw = static_cast<uint32_t>(
+                             std::min<uint64_t>(total_dwords - copied_dwords, 0x10000ULL));
                          const uint32_t seg_before = writer.segment_count();
                          st = writer.ensure_budget(12, n_bos + 2, n_relocs, NM_IB_SEG_CONTAINS_BLIT);
                          if (st != NM_EMIT_OK) return st;
@@ -79,3 +121,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                          }
                          const uint64_t cur_src = src_va + copied_dwords * 4u;
                          const uint64_t cur_dst = dst_va + copied_dwords * 4u;
+                         const uint32_t pkt[5] = {
+                             chunk_dw,
+                             static_cast<uint32_t>(cur_src & 0xFFFFFFFFu),
+                             static_cast<uint32_t>((cur_src >> 32) & 0xFFFFFFFFu),
+                             static_cast<uint32_t>(cur_dst & 0xFFFFFFFFu),

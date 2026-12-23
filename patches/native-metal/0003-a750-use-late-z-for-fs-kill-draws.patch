@@ -1,6 +1,13 @@
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 0d6fd0c..33e47a7 100644
 --- a/cpp/pm4-a740/src/sysmem_3d.cpp
 +++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -3596,15 +3596,10 @@
+@@ -4584,25 +4584,20 @@ NmEmitStatus emit_sysmem_lrz_update_for_draw(IbWriter &writer, NmSysmemLrzState
+     // when legal so both Early-LRZ and Early-Z reject occluded fragments while depth/stencil still write late.
+     if (!sDisableLrzV126 && lrz.has_depth_plane && !lrz.ds_is_s8_only) {
+         const bool ds_test_enable = z_test || sten;
+         const bool fs_kill = lrz.pipe_fs_kill_fragments || lrz.pipe_alpha_to_coverage;
+         enum a6xx_ztest_mode want_z_mode = A6XX_EARLY_Z;
          if (lrz.ds_is_s8_only || (ds_test_enable && lrz.pipe_force_late_z)) {
              want_z_mode = A6XX_LATE_Z;
          } else if (fs_kill) {
@@ -20,3 +27,8 @@
          }
          const uint32_t want_z_u32 = static_cast<uint32_t>(want_z_mode);
          if (!lrz.last_z_mode_valid || lrz.last_z_mode != want_z_u32) {
+             lrz.last_z_mode_valid = true;
+             lrz.last_z_mode = want_z_u32;
+             NmEmitStatus zst = writer.emit_reg32(A6XX_RB_DEPTH_PLANE_CNTL(.z_mode = want_z_mode));
+             if (zst != NM_EMIT_OK) return zst;
+             zst = writer.emit_reg32(GRAS_SU_DEPTH_PLANE_CNTL(A7XX, .z_mode = want_z_mode));

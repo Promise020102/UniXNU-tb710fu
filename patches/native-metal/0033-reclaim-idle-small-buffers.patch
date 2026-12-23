@@ -1,11 +1,13 @@
-Subject: [TB710FU] Reap idle Metal small-buffer slabs using the existing one-shot sweep
-
-Origin-Commit: cf03f3627735a6e8f2fc1fd3388bbb1f6f6a7226
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 11e29ce..39161e2 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -2170,6 +2170,7 @@
+@@ -2178,16 +2178,17 @@ static constexpr uint64_t kNMV2SmallBufMaxAllocBytes = 64ULL * 1024ULL;
+ static constexpr NSUInteger kNMV2SmallBufMaxIdleSlabs = 32u; // Max 8 MiB idle small-buffer slabs (R12)
+ 
+ @interface NMV2SmallBufferSlab : NSObject {
+ @public
+     NMV2BackendBox *_backendBox;
      NmV2ResourceInfo _res;
      uint64_t _epoch;
      uint64_t _highWater;
@@ -13,7 +15,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      uint32_t _liveCount;
      std::vector<std::pair<uint64_t, uint64_t>> _freeRanges;
  }
-@@ -3369,6 +3370,7 @@
+ @end
+ 
+ @implementation NMV2SmallBufferSlab
+ - (void)dealloc {
+     if (_res.token_id != 0) {
+@@ -3421,16 +3422,17 @@ struct NMV2BufVaEntry {
+ - (void)_returnSmallBufferSliceToSlab:(NMV2SmallBufferSlab *)slab
+                                offset:(uint64_t)offset
+                                  size:(uint64_t)size;
+ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
+                                      res:(const NmV2ResourceInfo &)res
                                    offset:(uint64_t)offset
                                      size:(uint64_t)size;
  - (void)_reapPendingSmallBufSlices;
@@ -21,19 +33,39 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
  - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
  - (void)_releaseIdleShaderAndSdsSlabs;
  - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
-@@ -4446,6 +4448,8 @@
+                           bytes:(const void *)srcBytes
+                         outSlab:(NMV2ShaderBinarySlab *__autoreleasing *)outSlab
+                         outInfo:(NmV2ResourceInfo *)outInfo
+                           outRc:(int32_t *)outRc;
+ - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
+@@ -4535,16 +4537,18 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
      }
-
+     [_ioSurfaceRootCond unlock];
+ 
+     if (toDestroy.count > 0) {
+         [self _destroyMarkedIoSurfaceRoots:toDestroy];
+     }
+ 
      uint64_t nextDeadline = [self _trimExpiredOwnedTexBosAtNs:nowNs];
 +    const uint64_t smallDeadline = [self _trimIdleSmallBufferSlabsAtNs:nowNs];
 +    if (smallDeadline < nextDeadline) nextDeadline = smallDeadline;
      const uint64_t transientDeadline = [self _trimExpiredTransientBosAtNs:nowNs];
      if (transientDeadline < nextDeadline) nextDeadline = transientDeadline;
      const uint64_t volDeadline = [self _purgeVolatileResourcesForce:NO atNs:nowNs];
-@@ -5092,11 +5096,13 @@
+     if (volDeadline < nextDeadline) nextDeadline = volDeadline;
+     [_ioSurfaceRootCond lock];
+     if (!_ioSurfaceCacheClosing) {
+         for (NMV2IoSurfaceRoot *r in _idleIoSurfaceLru) {
+             if (!r) continue;
+@@ -5192,39 +5196,71 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+     }
+     auto next = std::next(it);
+     if (next != ranges.end() && it->first + it->second == next->first) {
+         it->second += next->second;
+         ranges.erase(next);
      }
  }
-
+ 
 -- (void)_returnSmallBufferSliceLocked:(NMV2SmallBufferSlab *)slab
 +// The first idle slab arms the shared one-shot sweep. Later returns have
 +// no earlier deadline. Never take the timer lock while holding _smallBufLock.
@@ -46,7 +78,12 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      nm_v2_slab_insert_coalesced(slab->_freeRanges, offset, size);
      if (slab->_liveCount > 0u) {
          slab->_liveCount -= 1u;
-@@ -5109,12 +5115,42 @@
+     }
+     if (slab->_liveCount == 0u) {
+         [_activeSmallBufSlabs removeObjectIdenticalTo:slab];
+         if (!_smallBufClosing && slab->_epoch == _smallBufEpoch &&
+             _idleSmallBufSlabs.count < nm_v2_small_buf_max_idle_slabs()) {
+             const uint64_t slabBytes = slab->_res.size_bytes ? slab->_res.size_bytes : nm_v2_small_buf_slab_bytes();
              slab->_freeRanges.clear();
              slab->_freeRanges.emplace_back(0ULL, slabBytes);
              slab->_highWater = slabBytes; // Mark fully touched so reused slices always zero-init
@@ -87,9 +124,19 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +    retired = nil;
 +    return next;
  }
-
+ 
  - (void)_reapPendingSmallBufSlices {
-@@ -5144,9 +5180,11 @@
+     if (!_hasPendingSmallSlices.load(std::memory_order_acquire) || !_dev) return;
+     std::vector<NMV2PendingSmallSlice> batch;
+     NMV2_LOCK_RAW(_smallBufLock) {
+         if (_pendingSmallBufSlices.empty()) {
+             _hasPendingSmallSlices.store(false, std::memory_order_release);
+@@ -5244,28 +5280,31 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+         }
+         if (stCode == NM_V2_DESTROY_FREED) {
+             freed.push_back(std::move(item));
+         } else {
+             stillPending.push_back(std::move(item));
          }
      }
      __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2SmallBufferSlab *> *evicted = nil;
@@ -102,15 +149,27 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
          }
          if (!stillPending.empty()) {
              _pendingSmallBufSlices.insert(_pendingSmallBufSlices.end(),
-@@ -5156,6 +5194,7 @@
+                                           std::make_move_iterator(stillPending.begin()),
+                                           std::make_move_iterator(stillPending.end()));
+             _hasPendingSmallSlices.store(true, std::memory_order_release);
          }
      }
      evicted = nil;
 +    if (deadline) [self _scheduleIoSurfaceSweepForDeadlineNs:deadline];
  }
-
+ 
  - (NMV2SmallBufferSlab *)_allocSmallBufferSliceBytes:(uint64_t)alignedBytes
-@@ -5269,10 +5308,12 @@
+                                            outOffset:(uint64_t *)outOffset
+                                             outFresh:(BOOL *)outFresh {
+     if (outOffset) *outOffset = 0ULL;
+     if (outFresh) *outFresh = NO;
+     if (!_dev || alignedBytes == 0ULL || alignedBytes > kNMV2SmallBufMaxAllocBytes) return nil;
+@@ -5369,31 +5408,42 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+     return fresh;
+ }
+ 
+ - (void)_returnSmallBufferSliceToSlab:(NMV2SmallBufferSlab *)slab
+                                offset:(uint64_t)offset
                                   size:(uint64_t)size {
      if (!slab) return;
      __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2SmallBufferSlab *> *evicted = nil;
@@ -122,9 +181,9 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      evicted = nil;
 +    if (deadline) [self _scheduleIoSurfaceSweepForDeadlineNs:deadline];
  }
-
+ 
  - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
-@@ -5280,9 +5321,18 @@
+                                      res:(const NmV2ResourceInfo &)res
                                    offset:(uint64_t)offset
                                      size:(uint64_t)size {
      if (!slab || res.token_id == 0) return;
@@ -133,13 +192,19 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +        first = _pendingSmallBufSlices.empty();
          _pendingSmallBufSlices.push_back(NMV2PendingSmallSlice{slab, res, offset, size});
          _hasPendingSmallSlices.store(true, std::memory_order_release);
-+    }
+     }
 +    // One follow-up if the last draw went idle. The normal fence-complete
 +    // path still owns retries, including failures. Never poll a stuck token.
 +    if (first) {
 +        const uint64_t nowNs = nm_v2_uptime_ns();
 +        const uint64_t retry = 500ULL * 1000ULL * 1000ULL;
 +        if (nowNs <= UINT64_MAX - retry) [self _scheduleIoSurfaceSweepForDeadlineNs:nowNs + retry];
-     }
++    }
      _diagSmallBufDeferredFrees.fetch_add(1ULL, std::memory_order_relaxed);
  }
+ 
+ - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *evicted = nil;
+     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
+     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
+     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> oldSdsDedup;

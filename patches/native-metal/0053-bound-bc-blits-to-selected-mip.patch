@@ -1,8 +1,13 @@
 diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-index 726324372698d543580548c6e9c3a6d4e37249cb..cd27cf52ecb1b6478dbabe677a16c555d182ffbf 100644
+index 0073ea4..915d9e1 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -30671,13 +30671,38 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+@@ -30702,38 +30702,63 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         sourceLevel == 0 && destinationLevel == 0 &&
+         sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
+         destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
+         sourceSize.depth == 1 &&
+         sourceSize.width == s->_desc.width && sourceSize.height == s->_desc.height &&
          sourceSize.width == d->_desc.width && sourceSize.height == d->_desc.height &&
          s->_layout == d->_layout && sFmtFast == dFmtFast && sSamples == dSamples &&
          s->_bytesPerRow == d->_bytesPerRow && s->_res.size_bytes > 0 && d->_res.size_bytes > 0) {
@@ -48,7 +53,11 @@ index 726324372698d543580548c6e9c3a6d4e37249cb..cd27cf52ecb1b6478dbabe677a16c555
              std::vector<NMV2CmdPhysAccess> acc;
              nm_v2_append_texture_accesses(acc, s, NO);
              nm_v2_append_texture_accesses(acc, d, YES);
-@@ -30689,10 +30714,10 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+             if (![_cmdBuf _recordCommandAccesses:acc allowSplit:YES outDidSplit:nullptr]) return;
+             [_cmdBuf->_retainedObjects addObject:s];
+             [_cmdBuf->_retainedObjects addObject:d];
+             const int32_t crc = nm_v2_batch_blit_copy_buffer(
+                 _cmdBuf->_batch, s->_res.token_id, s->_res.token_generation,
                  s->_res.token_kind, s->_res.token_flags, sOff,
                  d->_res.token_id, d->_res.token_generation,
                  d->_res.token_kind, d->_res.token_flags, dOff,
@@ -61,11 +70,21 @@ index 726324372698d543580548c6e9c3a6d4e37249cb..cd27cf52ecb1b6478dbabe677a16c555
                  }
                  return;
              }
+             _cmdBuf->_hasGpuCommands = YES;
+             return;
+         }
+     }
+ 
 diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-index 9946d08b725b9be8af4487a06766990d4ccbed1b..d2fd43d74259d8639cca67add7a84ccf8fe871be 100644
+index 9946d08..d2fd43d 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-@@ -4562,6 +4562,86 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
+@@ -4557,16 +4557,96 @@ static void get_ivar_bytes(id obj, const char *ivarName, void *outVal, size_t le
+     Ivar iv = class_getInstanceVariable(object_getClass(obj), ivarName);
+     assert(iv != nullptr);
+     memcpy(outVal, (const uint8_t *)(__bridge const void *)obj + ivar_getOffset(iv), len);
+ }
+ 
  extern "C" int32_t nm_v2_host_test_copy_last_frozen_batch(
      NmV2Device *dev, uint8_t *out_buf, size_t buf_cap, size_t *out_len, uint64_t *out_as_gen);
  
@@ -152,7 +171,17 @@ index 9946d08b725b9be8af4487a06766990d4ccbed1b..d2fd43d74259d8639cca67add7a84ccf
  static void test_r14_batched_indexed_draws_did_modify_and_async_gl_flush(id<MTLDevice> dev) {
      @autoreleasepool {
          // 1. Batched pure indexed draws (> 64 consecutive draws on same NoCopy Managed IB):
-@@ -5841,6 +5921,7 @@ int main() {
+         //    must flush cleanly at 64 + remainder on endEncoding, coalesce read accesses into 1
+         //    entry, and preserve exact DrawIndexedPrimitives count in the frozen batch.
+         void *ibPages = nullptr;
+         assert(posix_memalign(&ibPages, 16384, 32768) == 0 && ibPages != nullptr);
+         memset(ibPages, 0, 32768);
+@@ -5836,16 +5916,17 @@ int main() {
+ #endif
+         NMV2_RUN_TEST(test_direct_lease_scan_with_unrelated_host_imports, dev);
+         NMV2_RUN_TEST(test_submit_and_pipeline_cache_not_blocked_by_shader_compile, dev);
+         NMV2_RUN_TEST(test_async_compile_runs_at_caller_qos, dev);
+         NMV2_RUN_TEST(test_realtime_executors_keep_queue_semantics, dev);
          NMV2_RUN_TEST(test_buffer_tracking_root_token_nocopy_and_small_slab, dev);
          NMV2_RUN_TEST(test_nonuniform_dispatch_threads_pm4_and_barrier_occupancy, dev);
          NMV2_RUN_TEST(test_bc1_to_bc7_textures_uploads_and_blits, dev);
@@ -160,3 +189,8 @@ index 9946d08b725b9be8af4487a06766990d4ccbed1b..d2fd43d74259d8639cca67add7a84ccf
          NMV2_RUN_TEST(test_cpu_error_preserves_shared_desc_arena, dev);
          NMV2_RUN_TEST(test_r4_purgeable_memory_chrome_and_gl_apis, dev);
          NMV2_RUN_TEST(test_r5_unload_shader_caches_and_iosurface_lru, dev);
+         NMV2_RUN_TEST(test_r7_single_sample_and_staging_pool, dev);
+         NMV2_RUN_TEST(test_chip_aware_single_sample_and_air_flags, dev);
+ #if !defined(NM_V2_NO_AIR_COMPILER)
+         NMV2_RUN_TEST(test_r9_air_compiler_idle_teardown);
+ #endif

@@ -1,11 +1,13 @@
-Subject: [TB710FU] Record external vertex buffer reads together per draw
-
-Origin-Commit: 6f5ec574cc196eb7627a6734f18fecd17dee6610
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 11ba500..1c2a7cf 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -36710,6 +36710,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -36705,16 +36705,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             }
+         }
+     }
+ 
+     BOOL preparedVertexBuffers = NO;
      const BOOL needVertexBuffers =
          (_vertexBuffersDirty || ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) != 0u));
      if (needVertexBuffers && _pipeline->_vertexAttrCount > 0 && _pipeline->_vertexBindingCount > 0) {
@@ -13,7 +15,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
          for (uint32_t i = 0; i < _pipeline->_vertexBindingCount; ++i) {
              const uint32_t slot = _pipeline->_vertexBindingSlotMap[i];
              __unsafe_unretained NMV2Buffer *buf = (slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexBuffers[slot] : nil;
-@@ -36745,11 +36746,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             __unsafe_unretained NMV2TransientBO *tbuf =
+                 (!buf && slot < kNMV2MaxComputeBufferSlots) ? _slots->vertexTransientBuffers[slot] : nil;
+             const NmV2ResourceInfo *res = buf ? &buf->_res : (tbuf ? &tbuf->_res : nullptr);
+             if (!res || res->token_id == 0) {
+                 static const uint8_t kZeroVb[64] = {0};
+@@ -36740,33 +36741,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                 vbBindings[i].token_flags = zeroBo->_res.token_flags;
+                 vbBindings[i].offset = (uint32_t)zeroOff;
+                 vbBindings[i].stride = 0u;
+                 vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
+                 vbSizes[i] = 64u;
                  continue;
              }
              if (buf && buf->_physRange.byteExtent != 0ULL) {
@@ -25,7 +37,12 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
              }
              vbBindings[i].token_id = res->token_id;
              vbBindings[i].token_generation = res->token_generation;
-@@ -36762,6 +36759,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+             vbBindings[i].token_kind = res->token_kind;
+             vbBindings[i].token_flags = res->token_flags;
+             vbBindings[i].offset = (buf || tbuf) ? _slots->vertexOffsets[slot] : 0u;
+             vbBindings[i].stride = ((_pipeline->_vertexBindingDynamicStrideMask >> i) & 1u) != 0u
+                                      ? _slots->vertexAttributeStrides[slot]
+                                      : _pipeline->_vertexBindingStrides[i];
              vbBindings[i].per_instance = _pipeline->_vertexBindingPerInstance[i];
              vbSizes[i] = _slots->vertexSizes[slot];
          }
@@ -36,3 +53,8 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
          bnd.flags |= NM_V2_DRAW_BUNDLE_VERTEX_BUFFERS;
          bnd.vertex_bindings = vbBindings;
          bnd.vertex_binding_sizes = vbSizes;
+         bnd.vertex_attrs = _pipeline->_vertexAttrs;
+         bnd.vertex_binding_count = _pipeline->_vertexBindingCount;
+         bnd.vertex_attr_count = _pipeline->_vertexAttrCount;
+         preparedVertexBuffers = YES;
+     }

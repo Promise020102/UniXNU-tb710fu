@@ -1,6 +1,13 @@
+diff --git a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
+index 1cbabe7..8169482 100644
 --- a/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
 +++ b/cpp/air-to-nir/include/air_to_nir/air_to_nir_cabi.h
-@@ -515,6 +515,13 @@
+@@ -541,24 +541,33 @@ typedef struct NmAirReflArgument {
+     uint32_t threadgroup_alignment;
+     uint32_t threadgroup_data_size;
+     uint32_t texture_type;       /* MTLTextureType */
+     uint32_t texture_data_type;  /* MTLDataType */
+     uint32_t is_depth_texture;
      uint32_t is_multisampled;
  } NmAirReflArgument;
  
@@ -14,7 +21,8 @@
  typedef struct NmAirInspectedReflection {
      uint32_t                stage;        /* NmAirShaderStage */
      NmAirReflArgument      *arguments;
-@@ -523,6 +530,8 @@
+     uint32_t                argument_count;
+     NmAirReflTypeNode      *types;
      uint32_t                type_count;
      NmAirReflStructMember  *members;
      uint32_t                member_count;
@@ -23,9 +31,21 @@
  } NmAirInspectedReflection;
  
  NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+                                                size_t metallib_size,
+                                                const char *function_name,
+                                                const NmAirFuncConstValue *func_constants,
+                                                uint32_t func_constant_count,
+                                                NmAirInspectedReflection *out_refl);
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 2145d7d..0e0e21d 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -1375,8 +1375,21 @@
+@@ -1778,18 +1778,31 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+     }
+ 
+     const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+     if (!afn) afn = mod.find_function_by_name(entry->func_name);
+ 
      ReflArenaBuilder arena{mod, {}, {}};
      std::vector<NmAirReflArgument> args_out;
      args_out.reserve(entry->inputs.size());
@@ -47,7 +67,17 @@
          if (raw_a.kind != nm::air::AirArgKind::Buffer &&
              raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
              raw_a.kind != nm::air::AirArgKind::Texture &&
-@@ -1505,6 +1518,7 @@
+             raw_a.kind != nm::air::AirArgKind::Sampler &&
+             raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
+             continue;
+         }
+ 
+@@ -1920,28 +1933,30 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+         case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
+         default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
+     }
+ 
+     bool oom = false;
      out_refl->arguments = dup_vec(args_out, &out_refl->argument_count, oom);
      out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
      out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
@@ -55,7 +85,12 @@
      if (oom) {
          nm_air_free_inspected_reflection(out_refl);
          return NM_AIR_ERR_OUT_OF_MEMORY;
-@@ -1517,6 +1531,7 @@
+     }
+     return NM_AIR_OK;
+ }
+ 
+ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
+     if (!refl) return;
      std::free(refl->arguments);
      std::free(refl->types);
      std::free(refl->members);
@@ -63,9 +98,21 @@
      std::memset(refl, 0, sizeof(*refl));
  }
  
+ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+                                                     size_t metallib_size,
+                                                     const char *function_name,
+                                                     uint32_t buffer_index,
+                                                     const NmAirFuncConstValue *func_constants,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e35fd91..cefa01e 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -8888,6 +8888,7 @@
+@@ -10656,16 +10656,17 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
+     NSSet<NSNumber *> *_declaredFunctionConstantIndices;
+     BOOL _hasFunctionConstantMetadata;
+     BOOL _stitchReflectionParsed;
+     NSArray *_stitchArguments;
+     id _stitchReturnType;
      // Pipeline reflection arguments from AIR metadata, built on first request (guarded by _lock).
      NSArray<NMV2Argument *> *_airReflectionArguments;
      BOOL _hasAirReflectionArguments;
@@ -73,7 +120,17 @@
      NSData *_ir3Bytecode;  // Must be non-empty compiled A740 IR3 before PSO creation (Contract 7)
      NSData *_immWordsData; // Optional IR3 immediate constant words (multiple of 4B)
      uint32_t _immConstOffsetVec4;
-@@ -16951,6 +16952,18 @@
+     int32_t _constsUboIdx;
+     uint32_t _constantDataOffset;
+     uint32_t _constantDataSize;
+     uint32_t _constlenVec4s;
+     uint32_t _instrlenBlocks;
+@@ -20528,16 +20529,28 @@ struct NMV2ReflectionObjectBuilder {
+             a->_isDepthTexture = (ra.is_depth_texture != 0u);
+             [args addObject:a];
+         }
+         return [args copy];
+     }
  };
  #endif
  
@@ -92,7 +149,17 @@
  @implementation NMV2Function
  + (const char *)nmV2ReferenceIOGPUClassName { return "_MTLFunction"; }
  - (instancetype)init {
-@@ -16988,8 +17001,16 @@
+     self = [super init];
+     if (!self) return nil;
+     // CRITICAL (#199.2): initialize unused regids to 0xFC and VPC locs to 255 so valid r0.x (0)
+     // is NEVER treated as unset!
+     _constsUboIdx = -1;
+@@ -20571,18 +20584,26 @@ struct NMV2ReflectionObjectBuilder {
+     return self;
+ }
+ - (id<MTLDevice>)device { return _device; }
+ - (NSString *)name { return _specializedName ?: _name; }
+ - (MTLFunctionType)functionType { return _functionType; }
  - (MTLFunctionOptions)options { return _options; }
  - (MTLPatchType)patchType { return MTLPatchTypeNone; }
  - (NSInteger)patchControlPointCount { return 0; }
@@ -111,7 +178,17 @@
  - (NSData *)_pluginReturnDataLocked {
      NMV2_LOCK(self) {
          return _pluginReturnData;
-@@ -17156,6 +17177,7 @@
+     }
+ }
+ - (BOOL)_ensureGlirCompiled:(NSError **)error {
+     NSData *glir = nil;
+     NSData *plug = nil;
+@@ -20739,42 +20760,55 @@ struct NMV2ReflectionObjectBuilder {
+     MTLFunctionConstantValues *fcSnap = nil;
+     NMV2_LOCK(self) {
+         if (_hasAirReflectionArguments) return _airReflectionArguments ?: @[];
+         mlData = _metallibData;
+         fnName = _name;
          fcSnap = _constantValuesSnapshot;
      }
      NSArray<NMV2Argument *> *built = @[];
@@ -119,7 +196,16 @@
  #if NM_V2_HAS_AIR_COMPILER
      if (mlData.length > 0 && fnName.length > 0) {
          std::vector<NmAirFuncConstValue> fcBuf;
-@@ -17172,6 +17194,17 @@
+         uint8_t fcHash[32]{};
+         if (fcSnap && !nm_v2_extract_fc_values(self, fcSnap, fcBuf, fcHash, nullptr)) {
+             fcBuf.clear();
+         }
+         NmAirInspectedReflection inspected{};
+         const NmAirStatus st = nm_air_metallib_inspect_reflection(
+             (const uint8_t *)mlData.bytes, mlData.length, fnName.UTF8String,
+             fcBuf.empty() ? nullptr : fcBuf.data(), (uint32_t)fcBuf.size(), &inspected);
+         if (st != NM_AIR_OK) {
+             // Not cached: a later request retries (e.g. after an allocation failure).
              return @[];
          }
          built = NMV2ReflectionObjectBuilder(inspected).arguments();
@@ -137,7 +223,10 @@
          nm_air_free_inspected_reflection(&inspected);
      }
  #else
-@@ -17182,6 +17215,7 @@
+     (void)mlData;
+     (void)fnName;
+     (void)fcSnap;
+ #endif
      NMV2_LOCK(self) {
          if (!_hasAirReflectionArguments) {
              _airReflectionArguments = built;
@@ -145,7 +234,17 @@
              _hasAirReflectionArguments = YES;
          }
          return _airReflectionArguments ?: @[];
-@@ -17745,6 +17779,7 @@
+     }
+ }
+ - (id)reflectionWithOptions:(MTLPipelineOption)options {
+     (void)options;
+     NMV2FunctionReflection *refl = [[NMV2FunctionReflection alloc] init];
+@@ -21833,16 +21867,17 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
+         fn->_functionConstantsDictionary = src->_functionConstantsDictionary;
+         fn->_declaredFunctionConstantIndices = src->_declaredFunctionConstantIndices;
+         fn->_hasFunctionConstantMetadata = src->_hasFunctionConstantMetadata;
+         fn->_stitchReflectionParsed = src->_stitchReflectionParsed;
+         fn->_stitchArguments = src->_stitchArguments;
          fn->_stitchReturnType = src->_stitchReturnType;
          fn->_airReflectionArguments = src->_airReflectionArguments;
          fn->_hasAirReflectionArguments = src->_hasAirReflectionArguments;
@@ -153,3 +252,8 @@
      }
      fn->_ir3Bytecode = src->_ir3Bytecode;
      fn->_immWordsData = src->_immWordsData;
+     fn->_immConstOffsetVec4 = src->_immConstOffsetVec4;
+     fn->_constsUboIdx = src->_constsUboIdx;
+     fn->_constantDataOffset = src->_constantDataOffset;
+     fn->_constantDataSize = src->_constantDataSize;
+     fn->_constlenVec4s = src->_constlenVec4s;

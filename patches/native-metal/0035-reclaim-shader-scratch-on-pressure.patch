@@ -1,11 +1,13 @@
-Subject: [TB710FU] Evict cached private scratch on Metal memory warnings
-
-Origin-Commit: 8b5b4a6afffcb8ab71e089dc4bf6a6bb7aaf2c49
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 274e9f9..561daa3 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3432,6 +3432,7 @@ struct NMV2BufVaEntry {
+@@ -3427,16 +3427,17 @@ struct NMV2BufVaEntry {
+ - (void)_deferSmallBufferSliceRetireSlab:(NMV2SmallBufferSlab *)slab
+                                      res:(const NmV2ResourceInfo &)res
+                                   offset:(uint64_t)offset
+                                     size:(uint64_t)size;
+ - (void)_reapPendingSmallBufSlices;
  - (uint64_t)_trimIdleSmallBufferSlabsAtNs:(uint64_t)nowNs;
  - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
  - (void)_releaseIdleShaderAndSdsSlabs;
@@ -13,7 +15,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
                            bytes:(const void *)srcBytes
                          outSlab:(NMV2ShaderBinarySlab *__autoreleasing *)outSlab
-@@ -3705,6 +3706,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+                         outInfo:(NmV2ResourceInfo *)outInfo
+                           outRc:(int32_t *)outRc;
+ - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
+                           bytes:(const void *)srcBytes
+                        immBytes:(uint64_t)immBytes
+@@ -3700,16 +3701,18 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+     if (ageNs >= nm_v2_iosurface_idle_ttl_ns()) return YES;
+     if (checkOwner && !nm_v2_iosurface_has_external_owner(nm_v2_root_owner_surface(r))) {
+         const uint64_t unownedTtl = nm_v2_iosurface_idle_unowned_ttl_ns();
+         if (unownedTtl == 0ULL || ageNs >= unownedTtl) return YES;
+     }
      return NO;
  }
  
@@ -22,7 +34,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  @implementation NMV2DeviceState
  - (void)_registerBufferVa:(uint64_t)gpuVa length:(uint64_t)length res:(const NmV2ResourceInfo &)res owner:(NMV2Buffer *)owner {
      if (gpuVa == 0ULL || res.token_id == 0ULL || !owner) return;
-@@ -3892,21 +3895,8 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+     uint64_t effLen = length;
+     if (res.size_bytes > 0ULL && (effLen == 0ULL || res.size_bytes < effLen)) {
+         effLen = res.size_bytes;
+     }
+     if (effLen == 0ULL || gpuVa > UINT64_MAX - effLen) return;
+@@ -3887,31 +3890,18 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+                 NMV2DeviceState *strongSelf = weakSelf;
+                 if (strongSelf) {
+                     const uint64_t nowNs = nm_v2_uptime_ns();
+                     (void)[strongSelf _purgeVolatileResourcesForce:YES atNs:nowNs];
+                     [strongSelf _purgeIdleIoSurfaceRootsForFault:NO bumpEpoch:NO];
                      [strongSelf _purgeTransientBoPool];
                      [strongSelf _purgeSmallBufferSlabsForFault:NO];
                      [strongSelf _purgeOwnedBoPoolForFault:NO];
@@ -46,7 +68,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
                      if (strongSelf->_dev) {
                          nm_v2_device_purge_pools(strongSelf->_dev);
                      }
-@@ -5471,6 +5461,42 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+                     [strongSelf _scheduleDebouncedMallocRelief];
+                 }
+             });
+             dispatch_resume(_ioSurfaceMemPressureSource);
+         }
+@@ -5466,16 +5456,52 @@ static inline void nm_v2_slab_insert_coalesced(std::vector<std::pair<uint64_t, u
+         }
+     }
+     oldSdsDedup.clear();
+     oldSdsSlab = nil;
+     evicted = nil;
      oldShaderSlab = nil;
  }
  
@@ -89,7 +121,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  - (void)_releaseIdleShaderAndSdsSlabs {
      // Drop device-side shader/SDS allocator tails & SDS dedup map without bumping _smallBufEpoch
      // so live caller-owned PSOs stay valid while unreferenced shader/SDS slab BOs free immediately.
-@@ -11254,6 +11280,17 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
+     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
+     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> oldSdsDedup;
+     NMV2_LOCK_RAW(_smallBufLock) {
+         oldShaderSlab = _curShaderSlab;
+@@ -11249,16 +11275,27 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
+     uint32_t _vertexBindingCount;
+     NmV2VertexAttrDesc _vertexAttrs[kNMV2MaxVertexAttrs];
+     uint32_t _vertexAttrCount;
+     NSString *_label;
+ }
  @property(readonly, nullable) NSString *label;
  @end
  
@@ -107,7 +149,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  static inline BOOL nm_v2_f32_bits_eq(float a, float b) {
      uint32_t ua = 0u, ub = 0u;
      memcpy(&ua, &a, sizeof(ua));
-@@ -38919,22 +38956,7 @@ static inline Class nm_v2_device_superclass(void) {
+     memcpy(&ub, &b, sizeof(ub));
+     return ua == ub;
+ }
+ 
+ static constexpr uint32_t kNMV2SamplerLodCacheSize = 4u;
+@@ -38914,32 +38951,17 @@ static inline Class nm_v2_device_superclass(void) {
+ - (BOOL)supportsTexture2DMultisampleArray { return NO; }
+ - (BOOL)supportsCustomBorderColor { return NO; }
+ - (BOOL)supportsSamplerAddressModeClampToHalfBorder { return NO; }
+ - (BOOL)supportsForceSeamsOnCubemaps { return NO; }
+ - (BOOL)supportsUnalignedVertexFetch { return YES; }
  - (void)unloadShaderCaches {
      NMV2DeviceState *st = nm_v2_state(self);
      if (!st) return;
@@ -131,3 +183,8 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      [st _trimExpiredOwnedTexBosAtNs:UINT64_MAX];
      [st _trimExpiredTransientBosAtNs:UINT64_MAX];
      if (st->_dev) {
+         nm_v2_device_purge_pools(st->_dev);
+     }
+     [st _scheduleDebouncedMallocRelief];
+ }
+ - (void)kickCleanupQueue {}

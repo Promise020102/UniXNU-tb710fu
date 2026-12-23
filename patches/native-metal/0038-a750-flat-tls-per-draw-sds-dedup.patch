@@ -1,11 +1,13 @@
-Subject: [TB710FU] Reuse TLS PerDrawSdsCtx with O(1)-reset flat hash dedup table
-
-Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b09c89a..c8c699f 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -1547,9 +1547,22 @@
+@@ -1560,19 +1560,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             bool per_slot_ubo = per_slot_ubo_enabled();
+             uint32_t const_base_gid() const {
+                 return per_slot_ubo ? kGidConstBasePerSlot : kGidConstBaseLegacy;
+             }
+             uint32_t max_const_slots() const {
                  return per_slot_ubo ? kMaxConstSlotsPerSlot : kMaxConstSlotsLegacy;
              }
  
@@ -29,7 +31,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              IbWriter scratch_gw{[] {
                  IbLimits lim{};
                  lim.max_dwords_per_ib = 512u;
-@@ -1578,6 +1589,22 @@
+                 lim.max_bo_refs_per_ib = 0u;
+                 lim.max_relocs_per_ib = 0u;
+                 lim.max_segments = 1u;
+                 lim.emit_ib1_preamble = false;
+                 lim.skip_reloc_tables = true;
+@@ -1591,16 +1604,32 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 uint32_t dst_off;
+                 uint32_t num_vec4s;
+                 bool operator==(const ConstSlotKey &o) const {
+                     return stage == o.stage && dst_off == o.dst_off && num_vec4s == o.num_vec4s;
+                 }
              };
              ConstSlotKey const_slots[kMaxConstSlotsLegacy]{};
              uint32_t const_slot_count = 0u;
@@ -52,7 +64,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              void reset_for_seam() {
                  vi_group_active = false;
                  bl1_group_active = false;
-@@ -1624,19 +1651,32 @@
+                 pf_group_active = false;
+                 ubo_active_mask = 0u;
+                 active_const_mask = 0u;
+                 const_slot_count = 0u;
+             }
+@@ -1637,29 +1666,42 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 return NM_EMIT_OK;
+             }
+             uint32_t intern_pool_slice(const std::vector<uint32_t> &words) {
+                 uint64_t h = 14695981039346656037ULL;
+                 for (uint32_t w : words) {
                      h ^= static_cast<uint64_t>(w);
                      h *= 1099511628211ULL;
                  }
@@ -94,7 +116,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                  }
                  return off;
              }
-@@ -4570,7 +4610,8 @@
+             NmEmitStatus begin_scratch_group(uint32_t max_dwords, uint32_t budget_dwords) {
+                 scratch_gw.reset_scratch(chip_id, max_dwords);
+                 NmEmitStatus st = scratch_gw.ensure_budget(budget_dwords, 0u, 0u, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                 if (st == NM_EMIT_OK) st = scratch_gw.begin_pass(pass_id, true);
+                 return st;
+@@ -4583,29 +4625,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             !hw_vsc_disabled(limits.chip_id) &&
+                             limits.vsc_bo_va != 0ULL &&
+                             limits.vsc_bo_bytes >= vsc_min_bo_bytes &&
+                             plan.total_tiles >= 4u &&
+                             initial_draw_count >= 16u &&
                              initial_draw_count <= 4096u &&
                              !next_is_begin_pass;
                          std::vector<uint32_t> &body_fb_load_offsets = tls_body_fb_load_offsets;
@@ -104,7 +136,9 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                          PassInnerState gmem_pstate{};
                          bool gmem_hoisted_wait_fence = false;
                          bool gmem_hoisted_signal_fence = false;
-@@ -4580,9 +4621,7 @@
+                         auto record_gmem_body_pass1 = [&](bool use_sds) -> NmEmitStatus {
+                             tls_gmem_body_batch.words.clear();
+                             tls_body_fb_load_offsets.clear();
                              gmem_hoisted_wait_fence = false;
                              gmem_hoisted_signal_fence = false;
                              if (use_sds) {
@@ -115,7 +149,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                                  body_sds_ctx.pool.reserve(static_cast<size_t>(initial_draw_count) * 24u);
                                  body_sds_ctx.patches.reserve(static_cast<size_t>(initial_draw_count) * 4u);
                              } else {
-@@ -6265,9 +6304,7 @@
+                                 body_sds_ctx.pool.clear();
+                                 body_sds_ctx.patches.clear();
+                                 body_sds_ctx.aborted = false;
+                             }
+                             IbWriter body_scratch(scratch_lim, std::move(tls_gmem_body_batch));
+@@ -6278,19 +6319,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 }
+                             }
+                         } else if (!sDisablePerDrawSds &&
+                             limits.chip_id == NM_ADRENO750_CHIP_ID &&
+                             use_hw_vsc &&
                              gmem_budget.use_ib2 &&
                              gmem_active_tiles >= 4u &&
                              pass_draw_count >= 16u) {
@@ -126,3 +170,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                              body_sds_ctx.pool.reserve(body_batch.words.size());
                              body_sds_ctx.patches.reserve(pass_draw_count * 4u);
                              IbWriter sds_scratch(scratch_lim, std::move(tls_gmem_sds_body_batch));
+                             NmEmitStatus sst = sds_scratch.ensure_budget(
+                                 scratch_lim.max_dwords_per_ib > 16u ? (scratch_lim.max_dwords_per_ib - 16u) : 0u,
+                                 0, 0, NM_IB_SEG_CONTAINS_RENDER_PASS);
+                             if (sst == NM_EMIT_OK) sst = sds_scratch.begin_pass(pass_id, true);
+                             std::vector<uint32_t> sds_fb_load_offsets;

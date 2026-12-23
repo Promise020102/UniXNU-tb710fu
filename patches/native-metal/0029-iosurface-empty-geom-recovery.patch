@@ -1,6 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 1c2a7cf..11e29ce 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -39127,12 +39127,23 @@
+@@ -40677,22 +40677,33 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     // Detect explicit bi-planar YCbCr request (invalid/Apple private YCbCr 500..505) vs explicit
+     // single-plane R8/RG8 views (which AVFoundation/CoreAnimation also use on '420v' IOSurfaces).
+     const BOOL bindBiPlanarYCbCr =
+         (ycbcrFmt != NM_FMT_NONE) &&
+         (rawMtlFmt == (uint64_t)MTLPixelFormatInvalid || (rawMtlFmt >= 500u && rawMtlFmt <= 505u));
  
      // Bracket IOSurface address queries with IOSurfaceLock/Unlock and compute tight per-plane
      // upper bounds (stopping before any higher plane!) before creating views or shadow copies (#179.4, #510).
@@ -25,7 +32,17 @@
      void *planeBase = (planeCount > 0) ? IOSurfaceGetBaseAddressOfPlane(iosurface, plane) : surfBase;
      size_t bpr = (planeCount > 0)
          ? IOSurfaceGetBytesPerRowOfPlane(iosurface, plane)
-@@ -39156,6 +39167,34 @@
+         : IOSurfaceGetBytesPerRow(iosurface);
+     size_t planeHeight = (planeCount > 0)
+         ? IOSurfaceGetHeightOfPlane(iosurface, plane)
+         : IOSurfaceGetHeight(iosurface);
+     void *plane1Base = bindBiPlanarYCbCr ? IOSurfaceGetBaseAddressOfPlane(iosurface, 1) : nullptr;
+@@ -40706,16 +40717,44 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+         const size_t row0 = (sw * 4u + 63u) & ~(size_t)63u;
+         const size_t row1 = (sw + 63u) & ~(size_t)63u;
+         if (sw > 0 && sh > 0 && row0 * sh + row1 * sh <= allocSize) {
+             planeBase = (uint8_t *)surfBase + ((plane == 0) ? 0u : (row0 * sh));
+             bpr = (plane == 0) ? row0 : row1;
              planeHeight = sh;
          }
      }
@@ -60,7 +77,17 @@
      // '&BGA' (Apple 16-line tiled lossless-compressed BGRA, e.g. WebKit GPU process): bytes-per-row
      // covers one 16-line tile row (16 x 16px-aligned width x 4). View as linear BGRA with pitch = bpr / 16
      // when it fits cleanly within the surface allocation. Disjoint from OPD2404 UBWC4 '&BGA' whose bpr
-@@ -39194,9 +39233,29 @@
+     // is already linear (width * 4 aligned to 64, so bpr / 16 < pw * 4).
+     if (surfFourCC == 0x26424741u /* '&BGA' */ && planeCount <= 1 && plane == 0 &&
+         bpr >= 1024u && (bpr % 16u) == 0u &&
+         (rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm ||
+          rawMtlFmt == (uint64_t)MTLPixelFormatBGRA8Unorm_sRGB)) {
+@@ -40745,19 +40784,39 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+             if (pi != plane && oAddr > p0Addr && oRel < nextPlaneRel) {
+                 nextPlaneRel = oRel;
+             }
+             if (bindBiPlanarYCbCr && plane1Base && pi != 1 && oAddr > p1Addr && oRel < p1NextPlaneRel) {
+                 p1NextPlaneRel = oRel;
              }
          }
      }
@@ -91,3 +118,8 @@
          nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "iosurface_empty_geom", desc, 0, 0);
          return nil;
      }
+     const uintptr_t surfAddr = (uintptr_t)surfBase;
+     const uintptr_t planeAddr = (uintptr_t)planeBase;
+     if (planeAddr < surfAddr) {
+         nm_v2_log_nil_tex("newTextureWithDescriptor:iosurface:plane:", "plane_before_surf", desc, 0, 0);
+         return nil;

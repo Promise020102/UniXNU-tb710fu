@@ -1,31 +1,13 @@
-Subject: [TB710FU] Allow concurrent async read-only shadow IOSurface sync and WindowServer commit offload
-
-Origin-Commit: fee1a01a00c52d168eeac8a5c28098582d00d79c
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
-WindowServer frames sampling non-64B-aligned read-only IOSurfaces (e.g.
-unaligned window surfaces/cursors/HUDs) populated _curBatchShadowSyncs with
-pure kNMV2ShadowAccessShadowRead entries, which:
-  1. Blocked commitAndWaitUntilSubmitted from offloading to WindowServer's
-     PRI 79R _rtSubmitExecutor (sync=0, inline=90), adding ~0.95 ms CPU
-     to ws_main_thread.
-  2. Forced 
-eedSyncRetire = YES, stalling ws_main_thread synchronously
-     inside 
-m_v2_wait_fence for ~5.0 ms/frame waiting for the GPU queue
-     (including MCPE's 4+ ms frame) to retire before returning.
-
-Track concurrent read-only GPU reservations via _sharedReadCount on
-NMV2IoSurfaceShadowRoot, downgrade newly uploaded pure-read shadow entries
-before GPU submit, release them asynchronously on st->_completionQueue, and
-allow WindowServer commitAndWaitUntilSubmitted async offload when all shadow
-entries are pure read-only. Exclusive reservations, writebacks, direct aliases,
-and seed changes continue to wait for _sharedReadCount == 0. Opt-out kill
-switch: NM_V2_SYNC_SHADOW_READ=1.
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 7e46bcc..eb3e9b6 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3088,9 +3088,11 @@
+@@ -3139,19 +3139,21 @@ static char kNMV2PresentQueueKey = 0;
+     size_t _planeHeight;
+     size_t _lastRowCopyBytes;     // Verified copyable bytes on final row (<= _origBpr)
+     uint32_t _shadowBpr;          // (origBpr + 63) & ~63
+     uint64_t _shadowViewBytes;    // shadowBpr * planeHeight (exact, NOT page-rounded!)
+     uint64_t _shadowAllocBytes;   // page-rounded BO allocation size
      uint32_t _refCount;           // Top-level wrapper refcount (protected by st->_shadowCond)
      NMV2IoSurfaceShadowRootState _state;
      BOOL _reserved;               // Cross-thread exclusive reservation (protected by st->_shadowCond)
@@ -37,7 +19,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
      BOOL _directNeedsCpuClean;    // YES after shadow writeback/CPU write until direct reader cleans CPU cache
      uint32_t _lastSyncedSeed;
      BOOL _faulted;                // Permanently YES after ANY unretired GPU fence -> never reusable!
-@@ -3131,9 +3133,18 @@
+ }
+ @end
+ 
+ @implementation NMV2IoSurfaceShadowRoot
+ - (void)dealloc {
+@@ -3182,20 +3184,29 @@ struct NMV2CmdPhysAccess {
+     BOOL isWrite;
+     BOOL syncDirectWrite = NO;           // wait GPU fence + cache acquire before IPC return (capture)
+ };
+ 
+ @interface NMV2ShadowSyncEntry : NSObject {
  @public
      NMV2IoSurfaceShadowRoot *_root;
      uint32_t _accessFlags; // bitwise OR of NMV2ShadowAccessFlags
@@ -45,7 +37,7 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
      std::vector<NmV2ResourceInfo> _directTokens;
  }
  @end
-+
+ 
 +static inline BOOL nm_v2_sync_shadow_read_enabled(void) {
 +    static const BOOL sSync = []() -> BOOL {
 +        const char *e = getenv("NM_V2_SYNC_SHADOW_READ");
@@ -53,10 +45,21 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
 +    }();
 +    return sSync;
 +}
- 
++
  @implementation NMV2ShadowSyncEntry
  @end
-@@ -7622,6 +7633,7 @@
+ 
+ // ============================================================================
+ // Device Backing State (retained via associated object on dynamic _MTLDevice)
+ // ============================================================================
+ @class NMV2Buffer;
+ struct NMV2BufVaEntry {
+@@ -7824,16 +7835,17 @@ nmv2_ios_root_unlocked:
+         }
+     }
+     for (NMV2IoSurfaceShadowRoot *r in roots) {
+         if (!r) continue;
+         if (r->_pendingCommittedWriteCount > 0u) {
              r->_pendingCommittedWriteCount -= 1u;
          }
          if (!r->_faulted && r->_refCount == 0u && !r->_reserved &&
@@ -64,7 +67,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
              !r->_pendingWriteback && r->_pendingCommittedWriteCount == 0u &&
              r->_state != NMV2IoSurfaceShadowRootStateDestroying) {
              r->_state = NMV2IoSurfaceShadowRootStateDestroying;
-@@ -7823,7 +7835,8 @@
+             [_liveShadowRoots removeObjectIdenticalTo:r];
+             if (!toReap) toReap = [[NSMutableArray alloc] init];
+             [toReap addObject:r];
+         }
+     }
+@@ -8025,17 +8037,18 @@ nmv2_ios_root_unlocked:
+ 
+ - (void)_releaseShadowRoot:(NMV2IoSurfaceShadowRoot *)root {
+     if (!root || !_shadowCond) return;
+     __attribute__((objc_precise_lifetime)) NMV2IoSurfaceShadowRoot *toDestroy = nil;
+     [_shadowCond lock];
      if (root->_refCount > 0u) {
          root->_refCount -= 1u;
      }
@@ -74,7 +87,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
          root->_pendingCommittedWriteCount == 0u && !root->_faulted &&
          root->_state != NMV2IoSurfaceShadowRootStateDestroying) {
          root->_state = NMV2IoSurfaceShadowRootStateDestroying;
-@@ -7958,6 +7971,7 @@
+         [_liveShadowRoots removeObjectIdenticalTo:root];
+         { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
+         toDestroy = root;
+         [_shadowCond broadcast];
+     }
+@@ -8160,16 +8173,17 @@ nmv2_ios_root_unlocked:
+     [_shadowCond lock];
+     for (NMV2IoSurfaceShadowRoot *r in roots) {
+         if (!r) continue;
+         r->_faulted = YES;
+         r->_state = NMV2IoSurfaceShadowRootStateFaulted;
          r->_shadowHasValidData = NO;
          r->_pendingWriteback = NO;
          r->_reserved = NO;
@@ -82,7 +105,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
          [_liveShadowRoots removeObjectIdenticalTo:r];
      }
      { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
-@@ -7981,7 +7995,7 @@
+     [_shadowCond broadcast];
+     [_shadowCond unlock];
+ 
+     // Quarantine unretired shadow roots until backend close so live GPU DMA can never UAF!
+     NMV2_LOCK(self) {
+@@ -8183,32 +8197,33 @@ nmv2_ios_root_unlocked:
+     [_shadowCond lock];
+     for (;;) {
+         if (root->_faulted || root->_state != NMV2IoSurfaceShadowRootStateActive ||
+             _shadowClosing || [self _hasFaultedDirectRangeOverlappingLocked:root->_physRange]) {
+             [_shadowCond unlock];
              if (outFaulted) *outFaulted = YES;
              return NO;
          }
@@ -91,7 +124,14 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
              ![self _hasInFlightDirectAccessOverlappingLocked:root->_physRange writesOnly:NO skipLeaseId:0ULL]) {
              root->_reserved = YES;
              [_shadowCond unlock];
-@@ -7996,7 +8010,8 @@
+             return YES;
+         }
+         [_shadowCond wait];
+     }
+ }
+ 
+ - (void)_releaseSingleShadowReservation:(NMV2IoSurfaceShadowRoot *)root {
+     if (!root || !_shadowCond) return;
      __attribute__((objc_precise_lifetime)) NMV2IoSurfaceShadowRoot *toDestroy = nil;
      [_shadowCond lock];
      root->_reserved = NO;
@@ -101,11 +141,20 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
          root->_pendingCommittedWriteCount == 0u &&
          root->_state != NMV2IoSurfaceShadowRootStateDestroying) {
          root->_state = NMV2IoSurfaceShadowRootStateDestroying;
-@@ -8138,11 +8153,29 @@
+         [_liveShadowRoots removeObjectIdenticalTo:root];
+         { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
+         toDestroy = root;
+     }
+     [_shadowCond broadcast];
+@@ -8341,37 +8356,62 @@ nmv2_ios_root_unlocked:
+         if (merged.count > 1) {
+             [merged sortUsingComparator:^NSComparisonResult(NMV2ShadowSyncEntry *a, NMV2ShadowSyncEntry *b) {
+                 if (a->_root->_boGeneration < b->_root->_boGeneration) return NSOrderedAscending;
+                 if (a->_root->_boGeneration > b->_root->_boGeneration) return NSOrderedDescending;
                  return NSOrderedSame;
              }];
          }
-+
+ 
 +        const BOOL allowSharedRead = !nm_v2_sync_shadow_read_enabled();
 +        auto canShareReadLocked = [&](NMV2ShadowSyncEntry *e) -> BOOL {
 +            if (!allowSharedRead || !e || !e->_root) return NO;
@@ -120,7 +169,7 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
 +            if ([self _hasCommittedDirectWriteOverlappingLocked:r->_physRange]) return NO;
 +            return YES;
 +        };
- 
++
          BOOL anyBusy = NO;
          for (NMV2ShadowSyncEntry *e in merged) {
 -            if (e->_root->_reserved ||
@@ -133,7 +182,14 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                                                       writesOnly:NO
                                                 gpuSubmittedOnly:NO
                                                      skipLeaseId:0ULL]) {
-@@ -8157,9 +8190,16 @@
+                 anyBusy = YES;
+                 break;
+             }
+         }
+         if (anyBusy) {
+             [_shadowCond wait];
+             continue;
+         }
  
          // Atomically claim ALL reservations and register direct-access lease under the SAME lock!
          for (NMV2ShadowSyncEntry *e in merged) {
@@ -153,7 +209,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
              }
          }
          uint64_t leaseId = 0ULL;
-@@ -8581,9 +8621,15 @@
+         if (!directAccesses.empty()) {
+             NMV2InFlightDirectLease lease{};
+             if (!_directLeasePool.empty()) {
+                 lease = std::move(_directLeasePool.back());
+                 _directLeasePool.pop_back();
+@@ -8783,19 +8823,25 @@ nmv2_ios_root_unlocked:
+ 
+ - (void)_releaseShadowReservationsForEntries:(NSArray<NMV2ShadowSyncEntry *> *)entries {
+     if (!entries || entries.count == 0 || !_shadowCond) return;
+     __attribute__((objc_precise_lifetime)) NSMutableArray<NMV2IoSurfaceShadowRoot *> *toReap = nil;
+     [_shadowCond lock];
      for (NMV2ShadowSyncEntry *e in entries) {
          NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
          if (!r) continue;
@@ -172,7 +238,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
              r->_state != NMV2IoSurfaceShadowRootStateDestroying) {
              r->_state = NMV2IoSurfaceShadowRootStateDestroying;
              [_liveShadowRoots removeObjectIdenticalTo:r];
-@@ -8608,7 +8654,7 @@
+             if (!toReap) toReap = [[NSMutableArray alloc] init];
+             [toReap addObject:r];
+         }
+     }
+     { const uint32_t _nmShadowCnt = (uint32_t)_liveShadowRoots.count; _liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); if (_backendBox) { os_unfair_lock_lock(&_backendBox->_didModifyFastLock); _backendBox->_liveShadowRootCount.store(_nmShadowCnt, std::memory_order_release); os_unfair_lock_unlock(&_backendBox->_didModifyFastLock); } }
+@@ -8810,17 +8856,17 @@ nmv2_ios_root_unlocked:
+     if (!entries || entries.count == 0) return YES;
+     if (!_dev) {
+         if (outErr) *outErr = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable during shadow prepare");
+         return NO;
+     }
  
      for (NMV2ShadowSyncEntry *e in entries) {
          NMV2IoSurfaceShadowRoot *r = e ? e->_root : nil;
@@ -181,7 +257,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
          if ((e->_accessFlags & (kNMV2ShadowAccessShadowRead | kNMV2ShadowAccessShadowWrite)) != 0u) {
              // #510 P1 #4/#7/#8/#9/#12 + F2/F3: Hold whole-root CPU cache scope across BOTH
              // `prepare_cpu_read` AND IOSurface read -> shadow upload copy!
-@@ -8682,8 +8728,13 @@
+             BOOL hasLeasedAlias = NO;
+             NMV2DirectRootCpuScope upScope{};
+             const int32_t prepRc = [self _beginDirectCpuCacheScopeForRanges:{r->_physRange}
+                                                                 extraTokens:{}
+                                                                 skipLeaseId:selfDirectLeaseId
+@@ -8884,18 +8930,23 @@ nmv2_ios_root_unlocked:
+                     r->_shadowHasValidData = NO;
+                     [_shadowCond unlock];
+                     if (outErr) *outErr = nm_make_error(mrc, @"mark_cpu_written failed after shadow upload");
+                     return NO;
+                 }
                  [_shadowCond lock];
                  r->_lastSyncedSeed = curSeed;
                  r->_shadowHasValidData = YES;
@@ -195,13 +281,20 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
              }
          }
          if ((e->_accessFlags & (kNMV2ShadowAccessDirectRead | kNMV2ShadowAccessDirectWrite)) != 0u &&
-@@ -8712,8 +8763,28 @@
+             !e->_directTokens.empty()) {
+             BOOL needClean = NO;
+             [_shadowCond lock];
+             needClean = r->_directNeedsCpuClean;
+             if (needClean) r->_directNeedsCpuClean = NO;
+@@ -8917,16 +8968,36 @@ nmv2_ios_root_unlocked:
+                     return NO;
+                 }
                  [self _endDirectCpuCacheScope:cleanScope
                                    writeRanges:{r->_physRange}
                               writeExtraTokens:e->_directTokens];
-+            }
-+        }
-+    }
+             }
+         }
+     }
 +    if (!nm_v2_sync_shadow_read_enabled() && _shadowCond) {
 +        BOOL downgraded = NO;
 +        [_shadowCond lock];
@@ -215,16 +308,27 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
 +                r->_sharedReadCount += 1u;
 +                e->_isSharedRead = YES;
 +                downgraded = YES;
-             }
++            }
 +        }
 +        if (downgraded) {
 +            [_shadowCond broadcast];
-         }
++        }
 +        [_shadowCond unlock];
-     }
++    }
      return YES;
  }
-@@ -26238,7 +26309,16 @@
+ 
+ - (BOOL)_finalizeShadowEntriesAfterRetire:(NSArray<NMV2ShadowSyncEntry *> *)entries
+                                  commitOk:(BOOL)commitOk
+                              fenceRetired:(BOOL)fenceRetired
+                                  outError:(NSError **)outErr {
+     if (!entries || entries.count == 0) return YES;
+@@ -26751,17 +26822,26 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+     //   2) Dispatch `_completeWithWaitCode:` (`[drawable present]`, status, handlers) onto the serial
+     //      `st->_completionQueue` so present order is strictly FIFO with preceding direct frames AND
+     //      re-entrant `[drawable present]` can NEVER deadlock while holding `_submitExecuting`!
+     // Non-shadowed CBs (100% of WindowServer frames!) stay on the fast async `_completionQueue` path!
+     if (submittedFence == 0 && lastAsyncSegFence != 0) {
          submittedFence = lastAsyncSegFence;
      }
      const BOOL tailCommitOk = (!hasExistingError && commitRc == NM_V2_OK);
@@ -242,7 +346,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
  
      // v79 / cd88bi: Scheduled-time CAMetalDrawable presentation (default ON on Adreno 750;
      // default OFF on dual-ring Adreno 740 so Ring 0 preemption can never overtake Ring 1 client
-@@ -26402,7 +26482,7 @@
+     // jobs — opt-in on A740 via NATIVE_METAL_SCHEDULED_PRESENT=1). Roll back on any chip via
+     // NATIVE_METAL_SCHEDULED_PRESENT=0, NATIVE_METAL_PRESENT_CPU_SYNC=1, or
+     // NATIVE_METAL_POST_COMPLETE_PRESENT=1.
+     const BOOL sScheduledPresentEnabled = nm_v2_scheduled_present_enabled(nm_v2_state_chip_id(st));
+     if (tailCommitOk && !needSyncRetire && hasAnyPresent && sScheduledPresentEnabled &&
+@@ -26915,17 +26995,17 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         }
+     } else if (submittedFence != 0 && st && st->_dev) {
+         if (st->_completionQueue) {
+             static const BOOL sDirectWaitEnabled = []() -> BOOL {
+                 const char *e = getenv("NM_V2_DIRECT_WAIT");
                  return !e || !e[0] || e[0] != '0';
              }();
              BOOL canDirectWait = NO;
@@ -251,7 +365,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                  st->_pendingDeferredPresents.load(std::memory_order_acquire) == 0u) {
                  NMV2_LOCK(self) {
                      canDirectWait =
-@@ -26443,8 +26523,8 @@
+                         (_completedHandlers.empty() &&
+                          _scheduledHandlers.count == 0 &&
+                          _pendingEventSignals.count == 0 &&
+                          _presentedDrawables.count == 0 &&
+                          _scheduledPresentTokens.empty());
+@@ -26956,18 +27036,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                 const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+                 const BOOL tailRetired = (wrc == NM_V2_OK);
+                 const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                     ? NM_V2_ERR_TIMEOUT
+                     : ((commitRc != NM_V2_OK) ? commitRc : wrc);
                  [self _completeWithWaitCode:finalRc
                                 fenceRetired:(allSubmittedFencesRetired && tailRetired)
                                  deviceState:st
@@ -262,7 +386,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                                 tailCommitOk:tailCommitOk
                            tailDirectLeaseId:tailDirectLeaseId];
                  for (NMV2CommandBuffer *f in coalescedFollowers) {
-@@ -26466,8 +26546,8 @@
+                     [f _completeWithWaitCode:finalRc
+                                 fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                                  deviceState:st
+                              tailShadowSyncs:nil
+                         tailReservationsHeld:NO
+@@ -26979,18 +27059,18 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             const int32_t wrc = nm_v2_wait_fence(st->_dev, submittedFence, remainingWaitNs());
+             const BOOL tailRetired = (wrc == NM_V2_OK);
+             const int32_t finalRc = (wrc == NM_V2_ERR_TIMEOUT)
+                 ? NM_V2_ERR_TIMEOUT
+                 : ((commitRc != NM_V2_OK) ? commitRc : wrc);
              [self _completeWithWaitCode:finalRc
                             fenceRetired:(allSubmittedFencesRetired && tailRetired)
                              deviceState:st
@@ -273,7 +407,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                             tailCommitOk:tailCommitOk
                        tailDirectLeaseId:tailDirectLeaseId];
              for (NMV2CommandBuffer *f in coalescedFollowers) {
-@@ -26485,8 +26565,8 @@
+                 [f _completeWithWaitCode:finalRc
+                             fenceRetired:(allSubmittedFencesRetired && tailRetired)
+                              deviceState:st
+                          tailShadowSyncs:nil
+                     tailReservationsHeld:NO
+@@ -26998,36 +27078,36 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+                        tailDirectLeaseId:0ULL];
+             }
+         }
+     } else if (hasAnyPresent && st && st->_completionQueue) {
+         [st _dispatchCompletion:^{
              [self _completeWithWaitCode:commitRc
                             fenceRetired:allSubmittedFencesRetired
                              deviceState:st
@@ -284,7 +428,16 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                             tailCommitOk:tailCommitOk
                        tailDirectLeaseId:tailDirectLeaseId];
              for (NMV2CommandBuffer *f in coalescedFollowers) {
-@@ -26503,8 +26583,8 @@
+                 [f _completeWithWaitCode:commitRc
+                             fenceRetired:allSubmittedFencesRetired
+                              deviceState:st
+                          tailShadowSyncs:nil
+                     tailReservationsHeld:NO
+                             tailCommitOk:tailCommitOk
+                        tailDirectLeaseId:0ULL];
+             }
+         }];
+     } else {
          [self _completeWithWaitCode:commitRc
                         fenceRetired:allSubmittedFencesRetired
                          deviceState:st
@@ -295,7 +448,17 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                         tailCommitOk:tailCommitOk
                    tailDirectLeaseId:tailDirectLeaseId];
          for (NMV2CommandBuffer *f in coalescedFollowers) {
-@@ -27146,10 +27226,23 @@
+             [f _completeWithWaitCode:commitRc
+                         fenceRetired:allSubmittedFencesRetired
+                          deviceState:st
+                      tailShadowSyncs:nil
+                 tailReservationsHeld:NO
+@@ -27724,20 +27804,33 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+         _queue->_rtSubmitExecutor != nullptr && _hasGpuCommands &&
+         gNmWsFinishHooked.load(std::memory_order_acquire) &&
+         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
+         const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
          if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
              BOOL canAsync = NO;
              NMV2_LOCK(self) {
@@ -320,3 +483,8 @@ switch: NM_V2_SYNC_SHADOW_READ=1.
                              _committedShadowWriteRoots.count == 0 &&
                              _error == nil);
              }
+             if (canAsync) {
+                 if (__builtin_expect(gNmCpuProf.active.load(std::memory_order_relaxed), 0)) {
+                     gNmCpuProf.wsCommitAsync.fetch_add(1u, std::memory_order_relaxed);
+                 }
+                 [_queue _commitBuffer:self preferInline:NO];

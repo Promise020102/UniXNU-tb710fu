@@ -1,11 +1,13 @@
-Subject: [TB710FU] Let the last pipeline and GPU command release private shader scratch
-
-Origin-Commit: b554c2b2b04614d081afe3c8ff41e4a654835cf9
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 39161e2..274e9f9 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -3179,8 +3179,10 @@
+@@ -3230,18 +3230,20 @@ struct NMV2BufVaEntry {
+     dispatch_queue_t _deferredReleaseQueue; // #510 P5-6: async drop queue for weak-loaded NMV2Buffer owners (never runs deallocator under locks/reservations!)
+     dispatch_queue_t _ioSurfaceMaintQueue;
+     dispatch_source_t _ioSurfaceSweepTimer;
+     dispatch_source_t _ioSurfaceMemPressureSource;
+     NSObject *_ioSurfaceTimerLock;
      NSMutableDictionary<NSString *, id> *_pipelineCache;
      NSMutableOrderedSet<NSString *> *_pipelineOrder;
      NSMutableDictionary<NSString *, id> *_stitchedLibCache;
@@ -18,7 +20,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      NSMutableArray *_timedOutRetained;
      NSMutableArray<NMV2TransientBO *> *_transientBoPool;
      uint64_t _transientBoPoolBytes;
-@@ -4241,7 +4243,8 @@
+     uint64_t _transientBoPoolEpoch;
+     std::vector<std::pair<NmV2ResourceInfo, uint64_t>> _pendingSharedTransientBos;
+     std::atomic<bool> _hasPendingSharedTransientBos;
+     std::atomic<uint64_t> _diagTransientPoolHits;
+     std::atomic<uint64_t> _diagTransientPoolMisses;
+@@ -4332,17 +4334,18 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
+     uint32_t bucket = 0u;
+     uint32_t sz = 512u;
+     while (sz < perItem && bucket < 7u) {
+         sz <<= 1u;
+         ++bucket;
      }
      const uint64_t alignedBytes = (totalBytes + 4095ULL) & ~4095ULL;
      NMV2_LOCK(self) {
@@ -28,3 +40,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
          if (existing && existing->_res.token_id != 0 && existing->_res.size_bytes >= alignedBytes) {
              return existing;
          }
+         NmV2ResourceInfo info{};
+         if (nm_v2_resource_alloc(_dev, NM_RES_BUFFER, alignedBytes, 4096, NM_FMT_NONE,
+                                  (uint32_t)std::min<uint64_t>(alignedBytes, UINT32_MAX), 1u,
+                                  (uint32_t)std::min<uint64_t>(alignedBytes, UINT32_MAX),
+                                  0ULL, &info) != NM_V2_OK ||

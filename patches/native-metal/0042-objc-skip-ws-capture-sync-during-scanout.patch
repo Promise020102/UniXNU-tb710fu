@@ -1,35 +1,9 @@
-Subject: [TB710FU] Skip synchronous capture fence wait during WindowServer linear scanout updates
-
-Origin-Commit: d61aa4df97e856eb9ed8dc287b8a3731b9b4c67f
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
-TB710FU GopDisplay scans out linear BGRA ('BGRA', NM_LAYOUT_LINEAR) IOSurfaces
-with kernel-side OPT-E1 per-surface GPU fence wait + GPU primary IRQ display
-wake (native_adreno_surface_fence / native_adreno_arm_display_watch).
-
-Upstream nm_v2_is_ws_linear_iosurface_write() only excluded UBWC ('&BGA'/'&w4a')
-swapchains, falsely flagging 100% of WindowServer linear scanout composite
-passes as direct screen-capture writes (_hasDirectCaptureWrite = YES). That:
-  1. Blocked WindowServer's PRI 79R _rtSubmitExecutor async offload
-     (WS_SUBMIT: async=0 inline=90).
-  2. Forced ws_main_thread to block synchronously in nm_v2_wait_fence for
-     ~4.1 ms/frame during 16-chunk MCPE waiting for the entire GPU queue to
-     retire before finishExternalUpdate could hand the swap to GopDisplay,
-     capping the 144 Hz display pipeline to 72 FPS (13.89 ms).
-
-Skip capture-write classification on WindowServer's main thread while inside
-CAWindowServerDisplay beginExternalUpdate..finishExternalUpdate (where
-finishExternalUpdate drains pending submits before handing off to GopDisplay).
-Capture writes outside beginExternalUpdate (screencapture, CGDisplayCreateImage)
-and in replayd (ScreenCaptureKit) keep synchronous capture wait intact.
-Opt-out kill switch: NATIVE_METAL_FORCE_WS_SCANOUT_SYNC=1.
-
-Keep the upstream borrowed texture references in the scanout check.
-The WindowServer exception requires the finish hook and a live update.
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index eb3e9b6..d13899d 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -12901,15 +12901,34 @@
+@@ -12941,16 +12941,35 @@ static inline void nm_v2_sync_buffer_shadow_tex(__unsafe_unretained NMV2Texture
+ // retirement + cache invalidation before signaling scheduled/returning.
  static inline BOOL nm_v2_is_ws_linear_iosurface_write(__unsafe_unretained NMV2Texture *tex) {
      if (__builtin_expect(!nm_v2_is_window_server_proc() && !nm_v2_is_replayd_proc(), 1)) return NO;
      static const bool sDisableCaptureSync = []() {

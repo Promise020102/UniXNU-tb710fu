@@ -1,11 +1,13 @@
-Subject: [TB710FU] Avoid preparing empty Metal state bundles on repeated indirect draws
-
-Origin-Commit: 320b422696fe704dd0bde006fc1acd1988bf3eb0
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 561daa3..3ad1ebd 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -34587,6 +34587,40 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+@@ -34582,16 +34582,50 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+     const uint32_t hints = (src != 0u && (src & ~spStages) == 0u) ? (1u | 2u | 128u) : 0u;
+     nm_v2_note_sync_diag(g_nm_diag_fence_syncs);
+     [_cmdBuf->_retainedObjects addObject:fence];
+     nm_v2_batch_fence_sync_scoped(_cmdBuf->_batch, 0u, src, NM_V2_STAGE_COMPUTE, hints);
+     _cmdBuf->_hasGpuCommands = YES;
  }
  @end
  
@@ -46,7 +48,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  @implementation NMV2RenderCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
  - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-@@ -35917,10 +35951,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+ - (NSUInteger)tileWidth { return 32; }
+ - (NSUInteger)tileHeight { return 32; }
+ - (BOOL)isMemorylessRender { return NO; }
+ - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+ - (void)pushDebugGroup:(NSString *)string { (void)string; }
+@@ -35912,51 +35946,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         bnd.stencil_front_read_mask = _depthStencil ? _depthStencil->_stencilFrontReadMask : 0xFFu;
+         bnd.stencil_back_read_mask = _depthStencil ? _depthStencil->_stencilBackReadMask : 0xFFu;
+         bnd.stencil_front_write_mask = _depthStencil ? _depthStencil->_stencilFrontWriteMask : 0xFFu;
+         bnd.stencil_back_write_mask = _depthStencil ? _depthStencil->_stencilBackWriteMask : 0xFFu;
+         bnd.stencil_front_ref = _stencilFrontRef;
          bnd.stencil_back_ref = _stencilBackRef;
      }
  
@@ -60,7 +72,12 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      const uint64_t vsReflTexLo = nm_v2_disable_bindless_skip()
          ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
      const uint64_t vsReflTexHi = nm_v2_disable_bindless_skip()
-@@ -35933,25 +35966,8 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
+     const uint64_t fsReflTexLo = nm_v2_disable_bindless_skip()
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskLo : _pipeline->_usedTexSlotMaskLo);
+     const uint64_t fsReflTexHi = nm_v2_disable_bindless_skip()
+         ? ~0ULL : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedTexSlotMaskHi : _pipeline->_usedTexSlotMaskHi);
+     const uint16_t vsReflSampMask = nm_v2_disable_bindless_skip()
          ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
      const uint16_t fsReflSampMask = nm_v2_disable_bindless_skip()
          ? (uint16_t)0xFFFFu : (_pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedSampSlotMask : _pipeline->_usedSampSlotMask);
@@ -88,7 +105,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      BOOL preparedVsBindless = NO;
      BOOL preparedFsBindless = NO;
      if (needVsBindless || needFsBindless) {
-@@ -37001,6 +37017,38 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+         auto prepareStageBindless = [&](uint32_t bindlessSlot,
+                                         BOOL usesArgbuf,
+                                         BOOL usesBufferVaTable,
+                                         BOOL hasRefl,
+                                         BOOL hasReflSlotMask,
+@@ -36996,16 +37012,48 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
+                         _pipeline->_fsRwBufSlotMask,
+                         _tier2HeapsBound ? 1 : 0,
+                         _pipeline->_fsUsesDescSet1 ? 1 : 0);
+     }
+     return YES;
  }
  
  - (BOOL)_flushDrawState {
@@ -127,3 +154,8 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      return [self _flushDrawStateAndCommitDraw:nullptr];
  }
  
+ - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
+            vertexStart:(NSUInteger)vertexStart
+            vertexCount:(NSUInteger)vertexCount
+          instanceCount:(NSUInteger)instanceCount
+           baseInstance:(NSUInteger)baseInstance {

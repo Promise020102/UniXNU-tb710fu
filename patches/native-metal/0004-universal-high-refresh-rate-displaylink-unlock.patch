@@ -1,6 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0bd6a8f..b5c6fa1 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -37038,6 +37038,398 @@
+@@ -46891,16 +46891,408 @@ static Class nm_v2_metal_device_class(void) {
+         class_addMethod(object_getClass(cls), @selector(resolveInstanceMethod:),
+                         (IMP)nm_v2_resolve_iogpu_instance_method, "B24@0:8:16");
+         objc_registerClassPair(cls);
+         deviceCls = cls;
+     });
      return deviceCls;
  }
  
@@ -399,7 +406,17 @@
  @implementation NativeAdrenoMetalDevice
  
  - (instancetype)initWithAcceleratorPort:(io_service_t)port {
-@@ -37071,6 +37460,7 @@
+     // Keep this IOGPUMetalDevice discovery shell alive forever because -[IOGPUMetalDevice dealloc]
+     // crashes tearing down uninitialized _deviceRef state when IOGPUMetalDevice's own private
+     // initializer was not run. The registered Metal device returned to callers is our separate
+     // dynamically-subclassed _MTLDevice instance (`NMV2MetalDevice`, #179.4).
+     static NSMutableArray *keptShells = nil;
+@@ -46925,16 +47317,17 @@ static Class nm_v2_metal_device_class(void) {
+     id deviceObj = [[cls alloc] init];
+     if (!deviceObj) {
+         return nil;
+     }
+     state->_device = deviceObj;
      objc_setAssociatedObject(deviceObj, &kNMV2DeviceStateKey, state,
                               OBJC_ASSOCIATION_RETAIN_NONATOMIC);
      nm_v2_fill_base_limits(deviceObj);
@@ -407,3 +424,8 @@
      return (NativeAdrenoMetalDevice *)deviceObj;
  }
  @end
+ 
+ #ifdef NM_V2_HOST_TEST
+ // Shared texture handles resolve their device from the registry ID stored on the IOSurface among the devices
+ // Metal enumerates. The host test device is not one of them; a test points it at the registry ID of one that is.
+ extern "C" void nm_v2_host_test_set_registry_id(id<MTLDevice> device, uint64_t registryID) {

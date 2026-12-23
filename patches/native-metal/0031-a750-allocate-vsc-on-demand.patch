@@ -1,24 +1,38 @@
-Subject: [TB710FU] Avoid starting VSC for small direct color batches
-
-Origin-Commit: 54fcd515fa659f079f7a9073e7bd52dbbc5b5cfb
-Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
-
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index 39161f3..2fa600f 100644
 --- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
 +++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
-@@ -147,6 +147,7 @@
+@@ -142,16 +142,17 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+     NmPm4SegmentedResult *out_result);
+ void nm_pm4_a740_release_borrowed(void);
+ 
  /* Allocation and static init must use the same cached concurrent-binning policy.
   * Initialize only the size/state pages. Return zero on a missing/short mapping. */
  uint32_t nm_pm4_a750_vsc_bo_bytes(void);
 +int nm_pm4_a750_concurrent_binning_enabled(void);
  int nm_pm4_a750_init_vsc(void *base, size_t bytes);
-
+ 
  /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
+ void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
+ 
+ /* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
+                                   uint32_t *cmd_index_out, uint32_t *opcode_out);
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 5df09ab..411c90d 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -2933,6 +2933,10 @@
-
+@@ -2924,16 +2924,20 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+         if (st != NM_EMIT_OK) return st;
+     }
+     out = std::move(batch_);
+     return NM_EMIT_OK;
+ }
+ 
  } // namespace nm::pm4
-
+ 
 +extern "C" int nm_pm4_a750_concurrent_binning_enabled(void) {
 +    return nm::pm4::a750_concurrent_bin_enabled() ? 1 : 0;
 +}
@@ -26,9 +40,21 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
  extern "C" uint32_t nm_pm4_a750_vsc_bo_bytes(void) {
      return nm::pm4::a750_concurrent_bin_enabled()
          ? NM_A750_VSC_CB_MIN_BO_BYTES : NM_A750_VSC_SLOT_STRIDE;
+ }
+ 
+ extern "C" int nm_pm4_a750_init_vsc(void *base, size_t bytes) {
+     static_assert(NM_A750_VSC_MIN_BO_BYTES <= NM_A750_VSC_SLOT_STRIDE);
+     static_assert(NM_A750_VSC_MIN_BO_BYTES == NM_A750_VSC_SIZE_OFFSET + 0x2000u);
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 1947e49..f6c82ff 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
 +++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -16029,6 +16029,7 @@
+@@ -16030,16 +16030,17 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+ 
+     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+ }
+ 
+ static void test_a750_vsc_scratch() {
      const char *env = std::getenv("NM_A750_CONCURRENT_BIN");
      const bool dual = env && *env && *env != '0';
      const size_t expected = (dual ? 2u : 1u) * NM_A750_VSC_SLOT_STRIDE;
@@ -36,14 +62,24 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
      assert(nm_pm4_a750_vsc_bo_bytes() == expected);
      std::vector<uint8_t> bytes(expected + 1u, 0x5au);
      assert(!nm_pm4_a750_init_vsc(nullptr, expected));
+     assert(!nm_pm4_a750_init_vsc(bytes.data(), expected - 1u));
+     assert(bytes[NM_A750_VSC_SIZE_OFFSET] == 0x5au);
+     assert(nm_pm4_a750_init_vsc(bytes.data(), bytes.size()));
+     for (size_t base = 0; base < expected; base += NM_A750_VSC_SLOT_STRIDE) {
+         assert(bytes[base] == 0x5au);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index e32c1a9..78607b6 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -820,6 +820,32 @@
+@@ -856,16 +856,42 @@ impl CommandPlan {
+     #[inline]
+     pub fn has_depth_pass(&self) -> bool {
+         self.arenas
              .pass_descs
              .iter()
              .any(|d| d.depth_stencil_attachment.is_some())
-+    }
-+
+     }
+ 
 +    /// A750 VSC needs >=4 draws, even after fusion. Presence of the BO
 +    /// also affects LRZ and indirect pass selection. Keep those cases
 +    /// and large command buffers on the existing allocation path.
@@ -68,13 +104,26 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +            }
 +        }
 +        false
-     }
-
++    }
++
      /// Collect unique `SetGraphicsBindless` descriptor-pool BO tokens referenced by this plan
-@@ -12188,6 +12214,56 @@
+     /// that are present in `self.explicit_leases` (typically 1..4 arena BOs).
+     pub fn collect_pinned_bindless_tokens(&self, out: &mut Vec<NmResourceToken>) {
+         out.clear();
+         let mut last: Option<(u64, u32)> = None;
+         for op in &self.ops {
+             let PlannedOp::SetGraphicsBindless { pool, .. } = *op else {
+                 continue;
+@@ -12376,16 +12402,66 @@ mod plan_arena_tests {
+         assert_eq!(counts(b), [128, 2, 1, 1, 1, 1, 1]);
+         for (id, main, bin, bar) in [(chip, 1, 0, false), (chip, 0, 1, false),
+             (native_metal_schema::ADRENO740_CHIP_ID, 0, 0, false), (chip, 0, 0, true)] {
+             assert_eq!(counts(make(id, main, bin, bar, false).unwrap()), vec![1; 135]);
+         }
+         assert!(matches!(make(chip, 0, 0, false, true), Err(PlanError::Emit(EmitStatus::BoundsOverflow))));
      }
-
-     #[test]
+ 
++    #[test]
 +    fn a750_vsc_demand_accounts_for_fusion_rollback_and_reuse() {
 +        let (_, t) = setup();
 +        let color = [RenderPassAttachment {
@@ -124,13 +173,24 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +        assert!(large.a750_may_need_vsc());
 +    }
 +
-+    #[test]
+     #[test]
      fn planned_op_is_a_small_copy_record() {
          fn assert_copy<T: Copy>() {}
          assert_copy::<PlannedOp>();
+         // Large payloads (pipelines, pass descriptors) live in the plan's arenas.
+         assert!(core::mem::size_of::<PlannedOp>() <= 128, "{}", core::mem::size_of::<PlannedOp>());
+     }
+ 
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index 6fb1aa4..13d9cf8 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -233,6 +233,7 @@
+@@ -228,16 +228,17 @@ unsafe extern "C" {
+         batch_len: usize,
+         expected_as_generation: u64,
+         config: *const NmPm4EmitConfig,
+         oq_config: *const NmPm4OqConfig,
+         out_result: *mut NmPm4SegmentedResult,
      ) -> i32;
      fn nm_pm4_a740_release_borrowed();
      fn nm_pm4_a750_vsc_bo_bytes() -> u32;
@@ -138,7 +198,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
      fn nm_pm4_a750_init_vsc(base: *mut u8, bytes: usize) -> i32;
      fn nm_pm4_a740_take_last_failure(
          site_out: *mut core::ffi::c_char,
-@@ -10351,16 +10352,22 @@
+         site_cap: usize,
+         cmd_index_out: *mut u32,
+         opcode_out: *mut u32,
+     ) -> i32;
+     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
+@@ -10970,26 +10971,32 @@ fn batch_commit_impl(
+                 } else {
+                     !is_a750
+                 };
+                 if !vsc_disabled {
+                     let has_rp = opt_prepared.as_ref().map_or_else(
                          || taken_plan.pass_count() > 0,
                          |p| p.telemetry.sysmem_pass_count > 0 || p.telemetry.gmem_pass_count > 0,
                      );
@@ -163,3 +233,8 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                      };
                      if need_vsc_alloc {
                          if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {
+                             if g.vsc_commit_pins > 0
+                                 || !g.submitted_fences.is_empty()
+                                 || g.backend.free_bo(old_tok).is_err()
+                             {
+                                 g.queue_vsc_bo_free(old_tok);

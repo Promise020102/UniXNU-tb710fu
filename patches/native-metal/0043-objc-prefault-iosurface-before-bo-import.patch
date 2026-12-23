@@ -1,30 +1,13 @@
-Subject: [TB710FU] Pre-fault IOSurface pages via userspace pmap before kernel BO_IMPORT
-
-Origin-Commit: 70ff559de2c9111504cebe9fb01552f7ebe53dc3
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
-When an app or WindowServer imports a newly allocated WriteCombine or
-InhibitCache IOSurface (e.g. Terminal Clear Dark, OPDTouchControl touch
-keyboard, or BootGraphics Apple logo) before userspace has faulted its pages,
-kernel BO_IMPORT wires the lazy pages and demand-zeroes them via the cacheable
-kernel direct map (WB-IS) without running DC CIVAC. Subsequent non-cacheable
-(WriteCombine/InhibitCache) CPU writes bypass the CPU cache to DRAM, and later
-CPU cache evictions of those stale dirty 0x00000000 zero lines overwrite
-64-byte (16x1 BGRA8, x % 16 == 0) strips of DRAM with alpha=0 transparent
-pixels, producing scattered horizontal wallpaper-bleed dashes across
-translucent windows (reproduced deterministically on TB710FU: 6,450..17,578
-exact 16x1 blocks on WriteCombine/InhibitCache -> 0 with pre-fault).
-
-Before calling nm_v2_resource_alloc_ex(NM_RES_EXTERNAL_IOSURFACE, ...) on a
-cache-miss import in _acquireIoSurfaceRootForDevice:, perform a read-only
-1-byte volatile read per 4 KiB page under IOSurfaceLockReadOnly so XNU faults
-each unmaterialized page through the userspace pmap (VM_WIMG_WCOMB /
-VM_WIMG_IO) and cleans/invalidates its zero-fill lines before kernel wiring.
-Opt-out kill switch: NATIVE_METAL_DISABLE_IOSURFACE_PREFAULT=1.
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index d13899d..4e232c0 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -6837,6 +6837,34 @@
+@@ -6980,16 +6980,44 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+         [self _drainDemotedManagedNoCopyRoots:iosDraining];
+         goto nmv2_ios_root_unlocked;
+     }
+     [_ioSurfaceRootCond unlock];
+ nmv2_ios_root_unlocked:
  
      // Perform kernel BO_IMPORT + BO_MAP strictly OUTSIDE `_ioSurfaceRootCond` so deferred-retire
      // fence waits (`nm_v2_wait_fence`) can never invert lock ordering with `_releaseIoSurfaceRoot:`.
@@ -59,3 +42,8 @@ Opt-out kill switch: NATIVE_METAL_DISABLE_IOSURFACE_PREFAULT=1.
      const uint16_t rootLayout = wantUbwc4 ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
      NmV2ResourceInfo rootInfo{};
      uint32_t effGpuAccess = effWantRo ? 1u : 3u;
+     int32_t rc = nm_v2_resource_alloc_ex(
+         _dev, NM_RES_EXTERNAL_IOSURFACE, totalPinBytes, 4096, fmt, rootLayout,
+         width, height, bpr, pageAlignedBase, effGpuAccess, &effGpuAccess, &rootInfo);
+     if (rc != NM_V2_OK && rootInfo.token_id == 0 &&
+         (rc == NM_V2_ERR_BACKEND || rc == NM_V2_ERR_PLAN)) {

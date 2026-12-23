@@ -1,6 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index b5c6fa1..9344b12 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -16134,9 +16134,11 @@
+@@ -20083,19 +20083,21 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
+                     }
+                 }
+             }
+         }
+ 
          memset(&fn->_fsPrefetch, 0, sizeof(fn->_fsPrefetch));
          // Always populate ij_write_disable & end_of_quad even when num_sampler_prefetch == 0
          // (Mesa tu_shader.cc:2347; QuartzCore fixed_frag_lph_cph sets eoq=1 with count=0, #337).
@@ -15,3 +22,8 @@
          fn->_fsPrefetch.end_of_quad = r.prefetch_end_of_quad ? 1u : 0u;
          if (r.num_sampler_prefetch > 0) {
              const uint32_t cnt = (r.num_sampler_prefetch <= 4u) ? r.num_sampler_prefetch : 4u;
+             fn->_fsPrefetch.count = cnt;
+             for (uint32_t i = 0; i < cnt; ++i) {
+                 const NmAirSamplerPrefetch &sp = r.sampler_prefetch[i];
+                 fn->_fsPrefetch.cmds[i].samp_bindless_id = sp.samp_bindless_id;
+                 fn->_fsPrefetch.cmds[i].tex_bindless_id = sp.tex_bindless_id;

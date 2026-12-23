@@ -1,11 +1,13 @@
-Subject: [TB710FU] Track texture and sampler changes per slot on both shader stages
-
-Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3ad1ebd..7e46bcc 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -12550,6 +12550,12 @@ struct NMV2SingleSampleResolveCopy {
+@@ -12545,16 +12545,22 @@ struct NMV2SingleSampleResolveCopy {
+     uint32_t _fsDirectUboDirtyBufMask;
+     uint32_t _fsVftMask;
+     uint64_t _vsTexMaskLo;
+     uint64_t _vsTexMaskHi;
+     uint64_t _fsTexMaskLo;
      uint64_t _fsTexMaskHi;
      uint16_t _vsSampMask;
      uint16_t _fsSampMask;
@@ -18,7 +20,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      BOOL _primitiveRestartEnabled;
      BOOL _hasCustomPrimitiveRestartIndex;
      uint32_t _primitiveRestartIndex;
-@@ -29568,6 +29574,12 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+     BOOL _hasDrawnInPass;
+     // Tile-aligned (64x32 px) dirty scissor tracker since the last FB-fetch barrier in this
+     // render pass: allows eliding redundant intra-pass CCU_CLEAN_COLOR + WFI barriers when
+     // consecutive WindowServer UI quads have strictly disjoint 64x32-aligned scissor rects.
+     struct { uint32_t x0, y0, x1, y1; } _fbDirtyRects[16];
+@@ -29563,16 +29569,22 @@ static void nm_v2_try_promote_ws_ubwc_texture(NMV2Texture *tex, uint64_t cbKey,
+     enc->_vertexBuffersDirty = NO;
+     enc->_vsBindlessDirty = YES;
+     enc->_fsBindlessDirty = YES;
+     enc->_vsDirtyBufMask = 0u;
+     enc->_vsDirectUboDirtyBufMask = 0u;
      enc->_vsDirtyVbSlotMask = 0u;
      enc->_fsDirtyBufMask = 0u;
      enc->_fsDirectUboDirtyBufMask = 0u;
@@ -31,7 +43,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      // Metal Spec Section 5.6.3: Primitive restart is enabled by default for all indexed draws
      // (0xFFFF for UInt16, 0xFFFFFFFF for UInt32), overridable via private SPI below.
      enc->_primitiveRestartEnabled = YES;
-@@ -34614,10 +34626,30 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     enc->_hasCustomPrimitiveRestartIndex = NO;
+     enc->_primitiveRestartIndex = 0u;
+     enc->_hasDrawnInPass = NO;
+     enc->_fbDirtyRectCount = 0u;
+     enc->_fbDirtyFullRt = NO;
+@@ -34609,20 +34621,40 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     const BOOL fsZeroBindless =
+         !nm_v2_disable_bindless_skip() && pso->_fsUsesDescSet1 &&
+         pso->_fsHasBindingReflection && pso->_fsHasReflectedSlotMask &&
+         !pso->_fsUsesArgbufSlots && !pso->_fsUsesBufferVaTable &&
+         (pso->_fsReflectedSlotMask[0] | pso->_fsReflectedSlotMask[1] |
           pso->_fsReflectedSlotMask[2] | pso->_fsReflectedSlotMask[3]) == 0ULL &&
          pso->_fsInlineSamplerCount == 0u && pso->_fsArgbufTpPtrCount == 0u &&
          pso->_fsFbFetchMask == 0u;
@@ -64,7 +86,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      return {vsReflBufMask, fsReflBufMask, needVsBindless, needFsBindless};
  }
  
-@@ -35456,19 +35488,17 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+ @implementation NMV2RenderCommandEncoder
+ + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalRenderCommandEncoder"; }
+ - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
+ - (NSUInteger)tileWidth { return 32; }
+ - (NSUInteger)tileHeight { return 32; }
+@@ -35451,54 +35483,52 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     _vsDirectUboDirtyBufMask |= bit;
+ }
+ 
+ - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
      if (!texture) {
          if (!_slots->vertexTextures[index]) return;
          _slots->vertexTextures[index] = nil;
@@ -88,7 +120,15 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  }
  
  - (void)setVertexTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
-@@ -35484,7 +35514,7 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         [self setVertexTexture:(textures ? textures[i] : nil) atIndex:(range.location + i)];
+     }
+ }
+ 
+ - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+     if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
+     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
+     if (!sampler) {
          if (!_slots->vertexSamplers[index]) return;
          _slots->vertexSamplers[index] = nil;
          _vsSampMask &= (uint16_t)~bit;
@@ -97,7 +137,7 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
          return;
      }
      __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
-@@ -35492,8 +35522,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     if (!s) return;
      if (_slots->vertexSamplers[index] == s) return;
      _slots->vertexSamplers[index] = s;
      _vsSampMask |= bit;
@@ -107,7 +147,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  }
  
  - (void)setVertexSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
-@@ -35640,19 +35670,17 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         [self setVertexSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+     }
+ }
+ 
+@@ -35635,55 +35665,53 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+ }
+ 
+ - (void)setFragmentTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index {
+     NM_CPUPROF_SCOPE(kNmProfSetTex);
+     if (_ended || !_slots || index >= kNMV2MaxTextureSlots) return;
      if (!texture) {
          if (!_slots->fragmentTextures[index]) return;
          _slots->fragmentTextures[index] = nil;
@@ -131,7 +181,16 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  }
  
  - (void)setFragmentTextures:(const id<MTLTexture> __nullable [__nonnull])textures withRange:(NSRange)range {
-@@ -35669,7 +35697,7 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         [self setFragmentTexture:(textures ? textures[i] : nil) atIndex:(range.location + i)];
+     }
+ }
+ 
+ - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index {
+     NM_CPUPROF_SCOPE(kNmProfSetState);
+     if (_ended || !_slots || index >= kNMV2MaxSamplerSlots) return;
+     const uint16_t bit = (uint16_t)(1u << (uint32_t)index);
+     if (!sampler) {
          if (!_slots->fragmentSamplers[index]) return;
          _slots->fragmentSamplers[index] = nil;
          _fsSampMask &= (uint16_t)~bit;
@@ -140,7 +199,7 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
          return;
      }
      __unsafe_unretained NMV2SamplerState *s = nm_v2_as_sampler(sampler);
-@@ -35677,8 +35705,8 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     if (!s) return;
      if (_slots->fragmentSamplers[index] == s) return;
      _slots->fragmentSamplers[index] = s;
      _fsSampMask |= bit;
@@ -150,7 +209,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
  }
  
  - (void)setFragmentSamplerStates:(const id<MTLSamplerState> __nullable [__nonnull])samplers withRange:(NSRange)range {
-@@ -36979,12 +37007,18 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     for (NSUInteger i = 0; i < range.length; ++i) {
+         [self setFragmentSamplerState:(samplers ? samplers[i] : nil) atIndex:(range.location + i)];
+     }
+ }
+ 
+@@ -36974,22 +37002,28 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     if (pipelineJustChanged) _pipelineStateDirty = NO;
+     if (_viewportScissorDirty) _viewportScissorDirty = NO;
+     if (_blendColorDirty) _blendColorDirty = NO;
+     if (needDepthBias) _depthBiasDirty = NO;
+     if (_depthStencilDirty) _depthStencilDirty = NO;
      if (preparedVsBindless) {
          _vsBindlessDirty = NO;
          _vsDirtyBufMask &= ~vsReflBufMask;
@@ -169,7 +238,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
          _hasEmittedFsBindless = YES;
          _lastFsBindlessPso = _pipeline;
      }
-@@ -37193,11 +37227,20 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+     if (preparedVsDirectUbos) {
+         _vsDirectUboDirtyBufMask &= ~_pipeline->_vsDirectUboRefBufMask;
+     }
+     if (preparedFsDirectUbos) {
+         _fsDirectUboDirtyBufMask &= ~_pipeline->_fsDirectUboRefBufMask;
+@@ -37188,21 +37222,30 @@ static inline NMV2DrawBindingNeeds nm_v2_draw_binding_needs(__unsafe_unretained
+         ((!_vsBindlessDirty && _hasEmittedVsBindless) || vsZeroBlFast) &&
+         ((!_fsBindlessDirty && _hasEmittedFsBindless) || fsZeroBlFast) &&
+         _pipeline->_fsFbFetchMask == 0u &&
+         ((!_vertexBuffersDirty && ((_vsDirtyVbSlotMask & _pipeline->_vertexBindingSlotMask) == 0u)) ||
+          _pipeline->_vertexAttrCount == 0u || _pipeline->_vertexBindingCount == 0u) &&
          !sLogDrawsFast) {
          const uint32_t vsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_vsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
          const uint32_t fsReflMask = _pipeline->_fsUsesDescSet1 ? _pipeline->_fsUsedBufSlotMask : _pipeline->_usedBufSlotMask;
@@ -190,7 +269,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
              (!vsDirectChanges || directOffset) &&
              ((_fsDirectUboDirtyBufMask & _pipeline->_fsDirectUboRefBufMask) == 0u)) {
              // A run can carry one direct vertex constant binding with
-@@ -37942,6 +37985,12 @@ regularIndexed:
+             // different offsets. Keep the normal staging and patch path
+             // for unaligned, transient, argument-buffer and mixed bindings.
+             if (directOffset) {
+                 const auto &u = _pipeline->_vsDirectUbos[0];
+                 const unsigned index = u.bufIndex;
+@@ -37937,16 +37980,22 @@ regularIndexed:
+     _vertexBuffersDirty = YES;
+     _vsBindlessDirty = YES;
+     _fsBindlessDirty = YES;
+     _vsDirtyBufMask = 0u;
+     _vsDirectUboDirtyBufMask = 0u;
      _vsDirtyVbSlotMask = 0u;
      _fsDirtyBufMask = 0u;
      _fsDirectUboDirtyBufMask = 0u;
@@ -203,3 +292,8 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      _lastVsBindlessPso = nil;
      _lastFsBindlessPso = nil;
      _vsBufMask = 0u;
+     _fsBufMask = 0u;
+     _vsTexMaskLo = 0ULL;
+     _vsTexMaskHi = 0ULL;
+     _fsTexMaskLo = 0ULL;
+     _fsTexMaskHi = 0ULL;

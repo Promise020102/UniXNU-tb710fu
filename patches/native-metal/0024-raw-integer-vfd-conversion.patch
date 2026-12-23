@@ -1,17 +1,38 @@
-Subject: [TB710FU] Restrict VFD float override to raw integers and preserve it for binning
-
-Origin-Commit: c1328a7067386932d1452ba884db6ac2b820cfae
-Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
-
+diff --git a/cpp/pm4-a740/src/sysmem_3d.cpp b/cpp/pm4-a740/src/sysmem_3d.cpp
+index 33e47a7..7f8c04e 100644
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3940,16 +3940,17 @@ NmEmitStatus emit_vertex_input_state(IbWriter &writer, const NmVertexInputPayloa
+         bool is_float = true;
+         uint32_t writemask = 0xFu;
+         enum a3xx_color_swap vswap = WZYX;
+         const auto hw_vfmt = map_vertex_format(a.vertex_format, is_float, writemask, vswap);
+         if (hw_vfmt == FMT6_NONE) {
+             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+         }
+         if (force_float) {
++            if (is_float) return NM_EMIT_ERR_INVALID_ARGUMENT;
+             is_float = true;
+         }
+         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+         // Golden A740 Turnip sets VFD_FETCH_INSTR.UNK30 = 1 on 2,378/2,378 (100%) fetches
+         // (Mesa tu_pipeline.cc:1985) and emits all VFD regs via PKT4 (never CRB).
+         const auto finstr = A6XX_VFD_FETCH_INSTR_INSTR(
+             i,
+             .idx = a.buffer_index,
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 0c3ccf4..8b6984b 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -982,6 +982,22 @@
+@@ -985,16 +985,32 @@ static inline uint32_t nm_v2_map_blend_op(MTLBlendOperation op) {
+         case MTLBlendOperationSubtract:        return NM_BLEND_OP_SUBTRACT;
+         case MTLBlendOperationReverseSubtract: return NM_BLEND_OP_REVERSE_SUBTRACT;
          case MTLBlendOperationMin:             return NM_BLEND_OP_MIN;
          case MTLBlendOperationMax:             return NM_BLEND_OP_MAX;
          default:                               return NM_BLEND_OP_ADD;
-+    }
-+}
-+
+     }
+ }
+ 
 +// Only raw integer fetches need a conversion override. Normalized, half
 +// and float formats already deliver floating-point values to the shader.
 +static inline bool nm_v2_raw_vertex_integer(uint32_t format) {
@@ -25,10 +46,23 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +            return true;
 +        default:
 +            return false;
-     }
- }
-
-@@ -43573,18 +43589,6 @@
++    }
++}
++
+ static inline uint32_t nm_v2_map_vertex_format(MTLVertexFormat fmt) {
+     switch (fmt) {
+         case MTLVertexFormatFloat:                 return NM_VTX_FMT_FLOAT;
+         case MTLVertexFormatFloat2:                return NM_VTX_FMT_FLOAT2;
+         case MTLVertexFormatFloat3:                return NM_VTX_FMT_FLOAT3;
+         case MTLVertexFormatFloat4:                return NM_VTX_FMT_FLOAT4;
+         case MTLVertexFormatUChar:                 return NM_VTX_FMT_UCHAR;
+         case MTLVertexFormatUCharNormalized:       return NM_VTX_FMT_UCHAR_NORM;
+@@ -45045,37 +45061,36 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                         break;
+                     }
+                 }
+                 if (!foundAttr) {
+                     continue;
                  }
              }
  #endif
@@ -47,11 +81,12 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
              if (attrCount >= kNMV2MaxVertexAttrs) {
                  if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"Layer 2 supports at most 16 active vertex attributes");
                  return nil;
-@@ -43593,6 +43597,17 @@
+             }
+             const uint32_t vfmt = nm_v2_map_vertex_format(ad.format);
              if (vfmt == NM_VTX_FMT_NONE) {
                  if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"unsupported MTLVertexFormat");
                  return nil;
-+            }
+             }
 +            if (nm_v2_raw_vertex_integer(vfmt)) {
 +                for (MTLAttribute *si in vsStageInputs) {
 +                    if (si.attributeIndex != a) continue;
@@ -62,10 +97,21 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +                    }
 +                    break;
 +                }
-             }
++            }
              const NSUInteger bufIdx = ad.bufferIndex;
              if (bufIdx >= kNMV2MaxComputeBufferSlots) {
-@@ -44615,7 +44630,7 @@
+                 if (error) *error = nm_make_error(NM_V2_ERR_INVALID_ARG, @"vertex attribute bufferIndex out of range");
+                 return nil;
+             }
+             int32_t packedBinding = slotToBinding[bufIdx];
+             if (packedBinding < 0) {
+                 if (bindingCount >= kNMV2MaxVertexBindings) {
+@@ -46094,17 +46109,17 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
+                             uint32_t binActiveAttrs = 0u;
+                             for (uint32_t ai = 0u; ai < attrCount && ai < 16u; ++ai) {
+                                 uint16_t bReg = 0x00FCu; // dead/stripped attribute (writemask=0, reg=0xFC)
+                                 for (uint32_t k = 0u; k < bvr.input_count && bvr.inputs != nullptr; ++k) {
+                                     if (!bvr.inputs[k].sysval && bvr.inputs[k].location == parsedAttrMetalLoc[ai]) {
                                          const uint32_t rId = bvr.inputs[k].regid & 0xFFu;
                                          if (rId != 0xFCu) {
                                              const uint32_t cmask = bvr.inputs[k].compmask & 0xFu;
@@ -74,13 +120,8 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                              binActiveAttrs += 1u;
                                          }
                                          break;
---- a/cpp/pm4-a740/src/sysmem_3d.cpp
-+++ b/cpp/pm4-a740/src/sysmem_3d.cpp
-@@ -3939,6 +3939,7 @@
-             return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-         }
-         if (force_float) {
-+            if (is_float) return NM_EMIT_ERR_INVALID_ARGUMENT;
-             is_float = true;
-         }
-         const bool instanced = pl.bindings[a.buffer_index].step_function != 0;
+                                     }
+                                 }
+                                 pso->_binningVfdDstRegid[ai] = bReg;
+                             }
+                             for (uint32_t ai = attrCount; ai < 16u; ++ai) {

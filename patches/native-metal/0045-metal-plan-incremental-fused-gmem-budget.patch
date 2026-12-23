@@ -1,18 +1,13 @@
-Subject: [TB710FU] Use O(N) incremental IB budget accumulator in fuse_gmem_render_passes
-
-Avoid O(K * N) rescanning of accumulated fused render-pass bodies and repeated
-FxHashSet resets across chained GMEM fusions (measured ~40% of CommandPlan
-prepare time on MCPE 16-chunk workloads).
-
-Origin-Commit: d3e08794c05c207106bf0d8666fc8c031d2db595
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
-Use the upstream Inline and Cached pipeline representations for shader
-and extension BO accounting. Keep per-op counters in the accumulator.
-
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 90c26ec..ff08bfe 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -10694,226 +10694,289 @@
+@@ -10766,96 +10766,34 @@ fn pass_body_references_any_target(
+     })
+ }
+ 
+ /// `#250.1`: Conservative upper-bound tile-multiplied IB dword, unique BO, and reloc estimator
+ /// mirroring `cpp/pm4-a740/src/emitter.cpp`'s exact GMEM word-budget formula and per-opcode
  /// `ensure_budget` upper bounds. Because every component is `>=` actual emitted words/BOs/relocs,
  /// any fusion accepted here is guaranteed to fit inside `pm4-a740` GMEM without overflowing to
  /// Sysmem or failing with `NM_EMIT_ERR_OUT_OF_CAPACITY`.
@@ -36,21 +31,7 @@ and extension BO accounting. Keep per-op counters in the accumulator.
 -        bos.clear();
 -    }
 -    let mut relocs: u32 = 0;
-+/// Incremental per-op body accumulator for `fuse_gmem_render_passes`, avoiding O(K * N) rescans
-+/// of the growing fused body when chaining K consecutive GMEM render passes.
-+#[derive(Clone, Copy, Default)]
-+struct FusedBodyBudgetScalars {
-+    body_words: u64,
-+    relocs: u32,
-+    reset_ds: bool,
-+    reset_blend: bool,
-+    reset_bias: bool,
-+    reset_prefetch: bool,
-+    any_vp: bool,
-+    vp0_before_first_draw: bool,
-+    seen_first_draw: bool,
-+}
- 
+-
 -    for att in &desc.color_attachments {
 -        if att.texture.id == 0 {
 -            continue;
@@ -100,7 +81,21 @@ and extension BO accounting. Keep per-op counters in the accumulator.
 -        bos.insert(ds.texture.id);
 -        relocs = relocs.saturating_add(1);
 -    }
--
++/// Incremental per-op body accumulator for `fuse_gmem_render_passes`, avoiding O(K * N) rescans
++/// of the growing fused body when chaining K consecutive GMEM render passes.
++#[derive(Clone, Copy, Default)]
++struct FusedBodyBudgetScalars {
++    body_words: u64,
++    relocs: u32,
++    reset_ds: bool,
++    reset_blend: bool,
++    reset_bias: bool,
++    reset_prefetch: bool,
++    any_vp: bool,
++    vp0_before_first_draw: bool,
++    seen_first_draw: bool,
++}
+ 
 -    let mut body_words: u64 = seam_count.saturating_mul(116); // emit_metal_default_dynamic_state (63 dwords + headroom)
 -    let mut reset_ds = false;
 -    let mut reset_blend = false;
@@ -121,7 +116,7 @@ and extension BO accounting. Keep per-op counters in the accumulator.
                          (
                              rp.pso.vs_shader.id,
                              rp.pso.fs_shader.id,
-                             rp.ext2_bos.of(&arenas.tokens),
+@@ -10863,177 +10801,273 @@ fn estimate_fused_gmem_ib_budget(
                          )
                      }
                      PlannedRenderPipelineEntry::Cached { prebuilt, .. } => (
@@ -426,7 +421,8 @@ and extension BO accounting. Keep per-op counters in the accumulator.
      }
      for pid in fused_pass_ids {
          if let Some(used) = pass_use_resources.get(pid) {
-@@ -10922,36 +10985,7 @@
+             for &(tok, _) in used {
+                 bos.insert(tok.id);
              }
          }
      }
@@ -464,7 +460,17 @@ and extension BO accounting. Keep per-op counters in the accumulator.
  }
  
  #[allow(clippy::too_many_arguments)]
-@@ -11386,6 +11420,8 @@
+ #[inline]
+ fn pass_visibility_for(
+     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+     pass_id: u32,
+ ) -> Option<(NmResourceToken, VisibilityResultType)> {
+@@ -11458,16 +11492,18 @@ fn fuse_legal_intra_cb_gmem_passes(
+         out.extend_from_slice(p1_body);
+         let mut merged_desc: Option<RenderPassDescriptor> = None;
+         let mut merged_unspl = unspl1;
+         let mut merged_draws = p1_body.iter().filter(|o| is_draw_op(o)).count();
+         let mut cur_ds_read_only = pass_ds_read_only.get(pid1 as usize).copied().unwrap_or(false);
          fused_pass_ids.clear();
          fused_pass_ids.push(pid1);
          let mut cur_end = end1;
@@ -473,7 +479,17 @@ and extension BO accounting. Keep per-op counters in the accumulator.
  
          // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
          // intervening operations between EndPass(a) and BeginPass(b).
-@@ -11542,21 +11578,39 @@
+         while cur_end + 1 < orig.len() {
+             let next_begin = cur_end + 1;
+             let PlannedOp::BeginPass {
+                 pass_id: pid2,
+                 unsplittable: unspl2,
+@@ -11614,31 +11650,49 @@ fn fuse_legal_intra_cb_gmem_passes(
+                     registry,
+                 )
+             {
+                 break;
+             }
  
              // #250.1: Enforce conservative tile-multiplied IB dword + BO + reloc upper-bound
              // guard BEFORE accepting fusion so planner fusion NEVER overflows emitter IB limits!
@@ -527,7 +543,17 @@ and extension BO accounting. Keep per-op counters in the accumulator.
              if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
                  || cand_total_dw > u64::from(max_ib_dwords)
                  || cand_bos > max_ib_bo_refs as usize
-@@ -11614,6 +11668,19 @@
+                 || cand_relocs > max_ib_relocs
+             {
+                 fused_pass_ids.pop();
+                 break;
+             }
+@@ -11686,16 +11740,29 @@ fn fuse_legal_intra_cb_gmem_passes(
+                     height: h,
+                 },
+                 viewport_index: 0,
+                 flags: 0,
+             });
              out.push(PlannedOp::SetFsPrefetch {
                  payload: NmFsPrefetchPayload::default(),
              });
@@ -547,3 +573,8 @@ and extension BO accounting. Keep per-op counters in the accumulator.
              out.extend_from_slice(p2_body);
              // Preserve P2's useResource:/useHeap: declarations on the fused pass (pid1).
              if let Some(p2_used) = pass_use_resources.remove(&pid2) {
+                 let dst = pass_use_resources.entry(pid1).or_default();
+                 for (tok, acc) in p2_used {
+                     if let Some(existing) = dst.iter_mut().find(|(t, _)| *t == tok) {
+                         existing.1 |= acc;
+                     } else {

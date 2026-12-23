@@ -1,14 +1,16 @@
-Subject: [TB710FU] Size A750 VSC scratch for the active binning mode
-
-Origin-Commit: 3971bdd407c4d37d0916db02730fd778740c9abd
-Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
-
+diff --git a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
+index f4d18ac..39161f3 100644
 --- a/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
 +++ b/cpp/pm4-a740/include/pm4_a740/pm4_a740_cabi.h
-@@ -144,6 +144,11 @@
+@@ -139,16 +139,21 @@ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
+     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
+     NmPm4SegmentedResult *out_result);
+ NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
+     const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
+     const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
      NmPm4SegmentedResult *out_result);
  void nm_pm4_a740_release_borrowed(void);
-
+ 
 +/* Allocation and static init must use the same cached concurrent-binning policy.
 + * Initialize only the size/state pages. Return zero on a missing/short mapping. */
 +uint32_t nm_pm4_a750_vsc_bo_bytes(void);
@@ -16,12 +18,24 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +
  /* Free buffers owned by NmPm4SegmentedResult. Safe to call on zeroed structs. */
  void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
-
+ 
+ /* Read and clear the thread-local last failure site recorded during PM4 emit/pack. */
+ int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
+                                   uint32_t *cmd_index_out, uint32_t *opcode_out);
+ 
+ /* Export a SegmentedResult to a Mesa .rd file on disk for offline cffdump verification. */
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index 2fb8e6a..5df09ab 100644
 --- a/cpp/pm4-a740/src/ib_writer.cpp
 +++ b/cpp/pm4-a740/src/ib_writer.cpp
-@@ -2932,3 +2932,21 @@
+@@ -2923,8 +2923,26 @@ NmEmitStatus IbWriter::finish(SegmentedBatch &out) {
+         NmEmitStatus st = close_current_segment(true, true);
+         if (st != NM_EMIT_OK) return st;
+     }
+     out = std::move(batch_);
+     return NM_EMIT_OK;
  }
-
+ 
  } // namespace nm::pm4
 +
 +extern "C" uint32_t nm_pm4_a750_vsc_bo_bytes(void) {
@@ -41,9 +55,95 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +    }
 +    return 1;
 +}
+diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+index 1ea6563..1947e49 100644
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -15080,16 +15080,21 @@ void test_pr71_fastsync_a740_vsc_gate_and_etc2_astc() {
+         rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+         rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+         rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+         NmA740GmemTilePlan tp{};
+         assert(nm_a740_plan_gmem_tiles(&rp, &tp) == NM_EMIT_OK && tp.total_tiles >= 2u);
+ 
+         NmA740VscPlan v_bad{};
+         assert(!plan_gmem_vsc_pipes(tp, v_bad, NM_A740_VSC_MIN_BO_BYTES - 4096u));
++        NmA740VscPlan v750{};
++        assert(!plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES - 1u, NM_ADRENO750_CHIP_ID));
++        assert(plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES, NM_ADRENO750_CHIP_ID));
++        assert(plan_gmem_vsc_pipes(tp, v750, nm_pm4_a750_vsc_bo_bytes(), NM_ADRENO750_CHIP_ID));
++        assert(v750.size_offset == NM_A750_VSC_SIZE_OFFSET);
+ 
+         NmA740VscPlan v8{}, v16{}, v32{};
+         assert(plan_gmem_vsc_pipes(tp, v8, 8u * 1024u * 1024u));
+         assert(v8.prim_strm_pitch == NM_A740_VSC_PRIM_STRM_PITCH);
+         assert(v8.draw_strm_pitch == NM_A740_VSC_DRAW_STRM_PITCH);
+         assert(v8.prim_offset == NM_A740_VSC_PRIM_OFFSET);
+         assert(v8.draw_offset == NM_A740_VSC_DRAW_OFFSET);
+         assert(v8.size_offset == NM_A740_VSC_SIZE_OFFSET);
+@@ -16021,29 +16026,52 @@ void test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence() {
+         assert(body_cache_inv >= 1u);
+ 
+         nm_pm4_a740_result_free(&res);
+     }
+ 
+     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
+ }
+ 
++static void test_a750_vsc_scratch() {
++    const char *env = std::getenv("NM_A750_CONCURRENT_BIN");
++    const bool dual = env && *env && *env != '0';
++    const size_t expected = (dual ? 2u : 1u) * NM_A750_VSC_SLOT_STRIDE;
++    assert(nm_pm4_a750_vsc_bo_bytes() == expected);
++    std::vector<uint8_t> bytes(expected + 1u, 0x5au);
++    assert(!nm_pm4_a750_init_vsc(nullptr, expected));
++    assert(!nm_pm4_a750_init_vsc(bytes.data(), expected - 1u));
++    assert(bytes[NM_A750_VSC_SIZE_OFFSET] == 0x5au);
++    assert(nm_pm4_a750_init_vsc(bytes.data(), bytes.size()));
++    for (size_t base = 0; base < expected; base += NM_A750_VSC_SLOT_STRIDE) {
++        assert(bytes[base] == 0x5au);
++        assert(bytes[base + NM_A750_VSC_SIZE_OFFSET - 1u] == 0x5au);
++        for (size_t off = NM_A750_VSC_SIZE_OFFSET; off < NM_A750_VSC_MIN_BO_BYTES; ++off)
++            assert(bytes[base + off] == 0u);
++        assert(bytes[base + NM_A750_VSC_MIN_BO_BYTES] == 0x5au);
++    }
++    assert(bytes[expected] == 0x5au);
++    std::printf("PASS: A750 VSC scratch %zu bytes\n", expected);
++}
++
+ int main(int argc, char **argv) {
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;
+     const char *split_rd = (argc >= 3) ? argv[2] : nullptr;
+     const char *rd_3d = (argc >= 4) ? argv[3] : nullptr;
+     const char *rd_gmem = (argc >= 5) ? argv[4] : nullptr;
+     const char *rd_ubwc = (argc >= 6) ? argv[5] : nullptr;
+     const char *rd_msaa_vp16 = (argc >= 7) ? argv[6] : nullptr;
+     const char *rd_layer67 = (argc >= 8) ? argv[7] : nullptr;
+     const char *rd_layer8a = (argc >= 9) ? argv[8] : nullptr;
+     const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
+     const char *rd_p01 = (argc >= 11) ? argv[10] : nullptr;
++    test_a750_vsc_scratch();
++    if (argc == 2 && !std::strcmp(argv[1], "--vsc-scratch-only")) return 0;
+     test_compute_and_blit_full_rd(full_rd);
+     test_auto_segmentation_and_state_restore(split_rd);
+     test_unsplittable_pass_strict_error();
+     test_negative_alignment_and_segment_limit();
+     test_164_hardware_and_split_regressions();
+     test_179_shared_size_and_cs_config_bounds();
+     test_phase3_layer1_sysmem_3d_and_negatives(rd_3d);
+     test_layer15_a740_bindless_descriptors();
+diff --git a/rust/native-metal-v2-ffi/src/lib.rs b/rust/native-metal-v2-ffi/src/lib.rs
+index e4cdc07..6fb1aa4 100644
 --- a/rust/native-metal-v2-ffi/src/lib.rs
 +++ b/rust/native-metal-v2-ffi/src/lib.rs
-@@ -232,6 +232,8 @@
+@@ -227,16 +227,18 @@ unsafe extern "C" {
+         batch_bytes: *const u8,
+         batch_len: usize,
+         expected_as_generation: u64,
+         config: *const NmPm4EmitConfig,
+         oq_config: *const NmPm4OqConfig,
          out_result: *mut NmPm4SegmentedResult,
      ) -> i32;
      fn nm_pm4_a740_release_borrowed();
@@ -52,7 +152,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
      fn nm_pm4_a740_take_last_failure(
          site_out: *mut core::ffi::c_char,
          site_cap: usize,
-@@ -10370,12 +10372,10 @@
+         cmd_index_out: *mut u32,
+         opcode_out: *mut u32,
+     ) -> i32;
+     fn nm_pm4_a740_last_error_detail() -> *const core::ffi::c_char;
+     fn nm_pm4_a740_compile_pso_draw_state(
+@@ -10989,22 +10991,20 @@ fn batch_commit_impl(
+                             if g.vsc_commit_pins > 0
+                                 || !g.submitted_fences.is_empty()
+                                 || g.backend.free_bo(old_tok).is_err()
+                             {
+                                 g.queue_vsc_bo_free(old_tok);
                              }
                              g.vsc_last_used = None;
                          }
@@ -68,7 +178,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                          } else {
                              static A740_VSC_BO_BYTES_CFG: std::sync::OnceLock<u64> =
                                  std::sync::OnceLock::new();
-@@ -10403,40 +10403,30 @@
+                             *A740_VSC_BO_BYTES_CFG.get_or_init(|| {
+                                 parse_vsc_bo_bytes(
+                                     std::env::var("NATIVE_METAL_VSC_BO_MB").ok().as_deref(),
+                                 )
+                             })
+@@ -11022,50 +11022,40 @@ fn batch_commit_impl(
+                                 coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                 cpu_access_mask: 3,
+                                 gpu_access_mask: 3,
+                                 capability_flags: 0,
+                             },
                              external_handle: None,
                          };
                          if let Ok(desc) = g.backend.allocate_or_import(&req) {
@@ -130,54 +250,8 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                          }
                      } else if g.vsc_bo.is_some() && vsc_va == 0 {
                          // as_gen bumped on non-RP batch -> safely retire stale VSC BO.
---- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
-+++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
-@@ -15079,6 +15079,11 @@
-
-         NmA740VscPlan v_bad{};
-         assert(!plan_gmem_vsc_pipes(tp, v_bad, NM_A740_VSC_MIN_BO_BYTES - 4096u));
-+        NmA740VscPlan v750{};
-+        assert(!plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES - 1u, NM_ADRENO750_CHIP_ID));
-+        assert(plan_gmem_vsc_pipes(tp, v750, NM_A750_VSC_MIN_BO_BYTES, NM_ADRENO750_CHIP_ID));
-+        assert(plan_gmem_vsc_pipes(tp, v750, nm_pm4_a750_vsc_bo_bytes(), NM_ADRENO750_CHIP_ID));
-+        assert(v750.size_offset == NM_A750_VSC_SIZE_OFFSET);
-
-         NmA740VscPlan v8{}, v16{}, v32{};
-         assert(plan_gmem_vsc_pipes(tp, v8, 8u * 1024u * 1024u));
-@@ -16020,6 +16025,27 @@
-     std::printf("PASS: test_vsc_binning_vs_only_earlypreamble_epilogue_and_fence\n");
- }
-
-+static void test_a750_vsc_scratch() {
-+    const char *env = std::getenv("NM_A750_CONCURRENT_BIN");
-+    const bool dual = env && *env && *env != '0';
-+    const size_t expected = (dual ? 2u : 1u) * NM_A750_VSC_SLOT_STRIDE;
-+    assert(nm_pm4_a750_vsc_bo_bytes() == expected);
-+    std::vector<uint8_t> bytes(expected + 1u, 0x5au);
-+    assert(!nm_pm4_a750_init_vsc(nullptr, expected));
-+    assert(!nm_pm4_a750_init_vsc(bytes.data(), expected - 1u));
-+    assert(bytes[NM_A750_VSC_SIZE_OFFSET] == 0x5au);
-+    assert(nm_pm4_a750_init_vsc(bytes.data(), bytes.size()));
-+    for (size_t base = 0; base < expected; base += NM_A750_VSC_SLOT_STRIDE) {
-+        assert(bytes[base] == 0x5au);
-+        assert(bytes[base + NM_A750_VSC_SIZE_OFFSET - 1u] == 0x5au);
-+        for (size_t off = NM_A750_VSC_SIZE_OFFSET; off < NM_A750_VSC_MIN_BO_BYTES; ++off)
-+            assert(bytes[base + off] == 0u);
-+        assert(bytes[base + NM_A750_VSC_MIN_BO_BYTES] == 0x5au);
-+    }
-+    assert(bytes[expected] == 0x5au);
-+    std::printf("PASS: A750 VSC scratch %zu bytes\n", expected);
-+}
-+
- int main(int argc, char **argv) {
-     test_standalone_scanout();
-     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
-@@ -16033,6 +16059,8 @@
-     const char *rd_layer8a = (argc >= 9) ? argv[8] : nullptr;
-     const char *rd_fusion = (argc >= 10) ? argv[9] : nullptr;
-     const char *rd_p01 = (argc >= 11) ? argv[10] : nullptr;
-+    test_a750_vsc_scratch();
-+    if (argc == 2 && !std::strcmp(argv[1], "--vsc-scratch-only")) return 0;
-     test_compute_and_blit_full_rd(full_rd);
-     test_auto_segmentation_and_state_restore(split_rd);
-     test_unsplittable_pass_strict_error();
+                         if let Some((_, old_tok, _, _)) = g.vsc_bo.take() {
+                             if g.vsc_commit_pins > 0
+                                 || !g.submitted_fences.is_empty()
+                                 || g.backend.free_bo(old_tok).is_err()
+                             {

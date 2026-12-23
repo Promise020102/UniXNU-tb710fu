@@ -1,14 +1,13 @@
-Subject: [TB710FU] Preserve AIR half precision, cache isolation and CoreImage fallback
-
-Origin-Commit: 86c642bdc409443bb7c28ef3485efc1d8ce15462 (TB710FU)
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
-Use upstream depth mip views and VS/FS buffer VA tables unchanged.
-Keep the upstream shader revision suffix when tagging board caches.
-
+diff --git a/cpp/air-to-nir/src/air_to_nir.cpp b/cpp/air-to-nir/src/air_to_nir.cpp
+index 360e292..3301d74 100644
 --- a/cpp/air-to-nir/src/air_to_nir.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir.cpp
-@@ -6283,6 +6283,31 @@
+@@ -6278,29 +6278,49 @@ private:
+             }
+             case 8: { // FPExt
+                 if (src_is_bf16) { nir_def *f32 = bf16_to_f32(s); out.ssa = dst_is_bf16 ? s : ((dbs == 32u) ? f32 : nir_f2fN(&b_, f32, dbs)); }
+                 else if (dst_is_bf16) out.ssa = f32_to_bf16(s);
+                 else out.ssa = nir_f2fN(&b_, s, dbs);
                  return true;
              }
              case 11: // BitCast
@@ -40,21 +39,34 @@ Keep the upstream shader revision suffix when tagging board caches.
                  if (s->num_components == dnc && sbs == dbs) {
                      out.ssa = s;
                      return true;
-@@ -6290,11 +6315,6 @@
+                 }
                  if (s->num_components * sbs == dnc * dbs) {
                      out.ssa = nir_bitcast_vector(&b_, s, dbs);
                      return true;
--                }
+                 }
 -                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
 -                if (!opts_.allow_fp16 && s->num_components == dnc) {
 -                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
 -                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
-                 }
+-                }
                  return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
              default:
+                 return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
+         }
+     }
+ 
+     nir_def *lower_air_convert(const std::string &name, nir_def *src) {
+         // Pattern: air.convert.<dst_cls>.<dst_ty>.<src_cls>.<src_ty>[.sat][_rte|_rtz|_rtp|_rtn]
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index 0e0e21d..a3ba826 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -68,22 +68,22 @@
+@@ -63,32 +63,32 @@ bool legacy_v34_revision() {
+     static const bool sLegacy = []() {
+         const char *e = std::getenv("NM_AIR_LEGACY_V34");
+         return e && e[0] != '\0' && e[0] != '0';
+     }();
+     return sLegacy;
  }
  
  constexpr const char *kRevisionV34AliasRtPre =
@@ -85,7 +97,17 @@ Keep the upstream shader revision suffix when tagging board caches.
  
  char *dup_string(const std::string &s, size_t *out_len = nullptr) {
      if (s.empty()) {
-@@ -694,7 +694,10 @@
+         if (out_len) *out_len = 0;
+         return nullptr;
+     }
+     char *p = static_cast<char *>(std::malloc(s.size() + 1));
+     if (!p) return nullptr;
+@@ -689,17 +689,20 @@ const char *nm_air_compiler_revision(void) {
+         if (nofsdynubo) tag += "-nofsdynubo";
+         if (ssbodynfold) tag += "-ssbodynfold";
+         if (early_preamble_disabled()) tag += "-noep";
+         if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
+         if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
          const size_t pos = base.find("-a750r3");
          return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
      }();
@@ -97,7 +119,17 @@ Keep the upstream shader revision suffix when tagging board caches.
  }
  
  uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
-@@ -2677,6 +2680,50 @@
+     return compiler ? compiler->chip_id : 0u;
+ }
+ 
+ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+                                            size_t metallib_size,
+@@ -2672,16 +2675,60 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
+         : (use_cs_nosalu ? compiler->ir3_nosalu : compiler->ir3);
+     void *ir3_safe_handle = use_gfx_preamble
+         ? compiler->ir3_gfx_safe
+         : (use_cs_nosalu ? compiler->ir3_nosalu_safe : compiler->ir3_safe);
+ #else
      void *ir3_handle = nullptr;
      void *ir3_safe_handle = nullptr;
  #endif
@@ -148,9 +180,21 @@ Keep the upstream shader revision suffix when tagging board caches.
      nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
          ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
  
+     if (res.status != NM_AIR_OK) {
+         out_shader->error_detail_utf8 = dup_string(res.error_detail);
+         return res.status;
+     }
+ 
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 8ed131c..0c3ccf4 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -43277,7 +43277,9 @@
+@@ -43272,28 +43272,30 @@ static NSString *nm_v2_msl_cache_path(NSString *cacheKeyArgs, NSData *sourceUtf8
+                     }
+                 }
+                 return lib;
+             }
+             return nil;
          }
          const BOOL serviceUnavailable =
              (failure && [failure containsString:@"codegen service unavailable"]);
@@ -161,7 +205,10 @@ Keep the upstream shader revision suffix when tagging board caches.
              nm_v2_oslog_err("newLibraryWithSource failed (in-process MTLCompiler): %.240s",
                              failure.UTF8String ?: "unknown");
              if (error) {
-@@ -43288,7 +43290,7 @@
+                 *error = [NSError errorWithDomain:MTLLibraryErrorDomain
+                                              code:MTLLibraryErrorCompileFailure
+                                          userInfo:@{NSLocalizedDescriptionKey: (failure ?: @"MSL compilation failed")}];
+             }
              return nil;
          }
      }
@@ -170,3 +217,8 @@ Keep the upstream shader revision suffix when tagging board caches.
      Class superCls = nm_v2_device_superclass();
      if (!superCls || !class_respondsToSelector(superCls, @selector(newLibraryWithSource:options:error:))) {
          nm_v2_oslog_err("newLibraryWithSource failed: _MTLDevice online MSL compiler unavailable");
+         if (error) *error = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"_MTLDevice online MSL compiler unavailable");
+         return nil;
+     }
+     struct objc_super sup = { self, superCls };
+     id mtlLib = CFBridgingRelease(

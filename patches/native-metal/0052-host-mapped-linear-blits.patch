@@ -1,16 +1,13 @@
-Subject: [TB710FU] Use deferred linear copies for mapped host-mock resources
-
-Origin-Commit: ade6b0b5820aabe697ad81b0746578d591b462ae (linear blit path)
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
-MockXnuTransport does not execute the GPU commands. Use the existing
-ordered CPU fallback for the newly accelerated copies on the host mock.
-Aligned transfer encoding and the on-device fast paths are unchanged.
-Keep all BC byte comparisons in the upstream test.
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 801f7a2..0073ea4 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -29999,6 +29999,19 @@
+@@ -30030,16 +30030,29 @@ static NSMutableArray<NMV2IoSurfaceShadowRoot *> *nm_v2_collect_cpu_blit_shadow_
+         if (!out) out = [[NSMutableArray alloc] init];
+         if ([out indexOfObjectIdenticalTo:sr] == NSNotFound) [out addObject:sr];
+     };
+     if (t->_iosurfaceShadowRoot) addRoot(t->_iosurfaceShadowRoot);
+     if (t->_plane1ShadowRoot) addRoot(t->_plane1ShadowRoot);
      return out;
  }
  
@@ -30,7 +27,17 @@ Keep all BC byte comparisons in the upstream test.
  @implementation NMV2BlitCommandEncoder
  + (const char *)nmV2ReferenceIOGPUClassName { return "IOGPUMetalBlitCommandEncoder"; }
  - (id<MTLDevice>)device { return _cmdBuf ? _cmdBuf->_device : nil; }
-@@ -31088,6 +31101,7 @@
+ - (void)insertDebugSignpost:(NSString *)string { (void)string; }
+ - (void)pushDebugGroup:(NSString *)string { (void)string; }
+ - (void)popDebugGroup {}
+ - (void)useResidencySet:(id<MTLResidencySet>)residencySet {
+     if (_cmdBuf) [_cmdBuf useResidencySet:residencySet];
+@@ -31119,16 +31132,17 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+     const uint64_t rowBytes = copyBx * (uint64_t)bpp;
+     const uint64_t srcSliceStride = [s _sliceStrideForMipLevel:sourceLevel pitch:srcPitch height:sh];
+     const uint64_t dstSliceStride = [d _sliceStrideForMipLevel:destinationLevel pitch:dstPitch height:dh];
+ 
+     // GPU Linear -> Linear sub-rect / mip / slice / 3D / texture-view blit fast path:
      // Routes through hardware A2D (64B-aligned) or CP_MEMCPY/CP_MEM_TO_MEM (4B-aligned)
      // instead of splitting the command buffer and draining the GPU to idle for a CPU memmove.
      if (!d->_gpuReadOnly && !s->_iosurfaceShadowRoot && !d->_iosurfaceShadowRoot &&
@@ -38,7 +45,17 @@ Keep all BC byte comparisons in the upstream test.
          s->_res.token_id != 0 && d->_res.token_id != 0 &&
          s->_res.gpu_va != 0ULL && d->_res.gpu_va != 0ULL &&
          dFmt != NM_FMT_NONE && dFmt != NM_FMT_DEPTH32_FLOAT_STENCIL8 &&
-@@ -31717,6 +31731,7 @@
+         srcPitch > 0 && dstPitch > 0 &&
+         srcPitch <= UINT32_MAX && dstPitch <= UINT32_MAX &&
+         sw <= 16384u && sh <= 16384u && dw <= 16384u && dh <= 16384u &&
+         (uint64_t)srcPitch >= rowBytes &&
+         (uint64_t)dstPitch >= (((uint64_t)destinationOrigin.x / (uint64_t)bw) + copyBx) * (uint64_t)bpp) {
+@@ -31748,16 +31762,17 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+         }
+         _cmdBuf->_hasGpuCommands = YES;
+         return;
+     }
+ 
      // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
      // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
      if (!d->_gpuReadOnly && d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
@@ -46,7 +63,17 @@ Keep all BC byte comparisons in the upstream test.
          (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
          const uint64_t lastDstOff =
              mipOff +
-@@ -32503,6 +32518,7 @@
+             (uint64_t)(destinationOrigin.z + sourceSize.depth - 1u) * texSliceStride +
+             (dstBy + copyBy - 1u) * (uint64_t)texPitch +
+             dstBx * (uint64_t)bpp;
+         if (lastDstOff <= d->_res.size_bytes && rowBytes <= d->_res.size_bytes - lastDstOff) {
+             std::vector<NMV2CmdPhysAccess> acc;
+@@ -32534,16 +32549,17 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
+         _cmdBuf->_hasGpuCommands = YES;
+         return;
+     }
+ 
+     // v229: Pure GPU unaligned copyFromTexture:toBuffer: (both LINEAR and UBWC_4/TILED_6_3!).
      // Eliminates per-frame kNMV2SegCpuBlit synchronous GPU drains on the serial submit thread
      // (e.g., Cyberpunk 2077's ping-pong luminance/exposure texture readbacks!).
      if (s->_layout == NM_LAYOUT_LINEAR && !s->_iosurfaceShadowRoot &&
@@ -54,3 +81,8 @@ Keep all BC byte comparisons in the upstream test.
          (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
          const uint64_t lastSrcOff =
              mipOff +
+             (uint64_t)(sourceOrigin.z + sourceSize.depth - 1u) * texSliceStride +
+             (srcBy + copyBy - 1u) * (uint64_t)texPitch +
+             srcBx * (uint64_t)bpp;
+         if (lastSrcOff <= s->_res.size_bytes && rowBytes <= s->_res.size_bytes - lastSrcOff) {
+             std::vector<NMV2CmdPhysAccess> acc;

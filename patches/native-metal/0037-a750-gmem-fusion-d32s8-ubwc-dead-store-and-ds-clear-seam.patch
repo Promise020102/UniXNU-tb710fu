@@ -1,23 +1,355 @@
-Subject: [TB710FU] Enable A750 D32S8 UBWC GMEM fusion, dead-store elision and in-tile DS-clear seam
-
-Origin-Commit: 3407bd22257867df96fc458134bbed5467fa0ba9
-Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
-
+diff --git a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+index ad89251..dcc2a15 100644
+--- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
++++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
+@@ -922,16 +922,25 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
+ NmEmitStatus emit_gmem_concurrent_br_done(IbWriter &writer);
+ struct NmGmemTileCondSkip {
+     uint32_t pipe = 0u;
+     uint32_t slot = 0u;
+     uint32_t cond_dwords_idx = UINT32_MAX;
+     uint32_t cond_start_wc = 0u;
+ };
+ 
++NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
++                                       const NmRenderPassBeginPayload &rp,
++                                       const NmA740GmemTilePlan &plan,
++                                       const NmA740GmemClipRect *clip,
++                                       bool clear_depth,
++                                       bool clear_stencil,
++                                       uint32_t clear_depth_bits,
++                                       uint8_t clear_stencil_val);
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+                                   uint32_t tx,
+                                   uint32_t ty,
+                                   uint32_t dynamic_reset_mask = NM_DYN_RESET_ALL,
+                                   uint32_t fb_fetch_desc_off = 0u,
+                                   uint32_t fb_fetch_tex_count = 0u,
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index b874f51..b09c89a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1460,16 +1460,19 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+         // SYSMEM: emit it right after the bind from the descriptors at `fb_tex_desc_off`.
+         // GMEM recording: note the body word offset after the bind; the tile loop splits the
+         // body there and emits the load from IB1 on every tile.
+         uint32_t fb_tex_desc_off = 0u;
+         uint32_t fb_tex_count = 0u;
+         std::vector<uint32_t> *fb_load_offsets = nullptr;
+         bool indirect_wfm_done = false;
+         bool binning_only = false;
++        const NmRenderPassBeginPayload *gmem_rp = nullptr;
++        const NmA740GmemTilePlan *gmem_plan = nullptr;
++        const NmA740GmemClipRect *gmem_clip = nullptr;
+         NmSysmemLrzState lrz{};
+         bool depth_written_in_pass = false;
+         bool pipe_has_a2c_or_sample_shading = false;
+         bool pipe_base_late_z = false;
+         uint64_t oq_vis_buf_va = 0ULL;
+         uint64_t oq_vis_buf_size = 0ULL;
+         uint64_t oq_scratch_va = 0ULL;
+         std::vector<NmOqSlotDesc> *oq_slots = nullptr;
+@@ -1989,28 +1992,28 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_SET_SHADER_UBO: return 8u;
+             case NM_CMD_SET_FS_PREFETCH: return 16u;
+             case NM_CMD_DRAW_PRIMITIVES: return 38u;
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES: return 46u;
+             case NM_CMD_DRAW_PRIMITIVES_INDIRECT: return 32u;
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE:
+-            case NM_CMD_BARRIER: return 32u;
++            case NM_CMD_BARRIER: return (c.inline_args[0] == 0x4E4D445300000010ULL) ? 64u : 32u;
+             default: return 16u;
+         }
+     };
+ 
+     // Scan one validated pass once, including the budget needed on a
+     // GMEM -> SYSMEM demotion. Fused passes must re-evaluate framebuffer
+     // reads across the removed seams, not reuse the first pass's flags.
+     struct PassFacts {
+         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
+         uint64_t sys_words;
+-        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
++        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, has_ds_clear_seam;
+     };
+     // Keep GMEM/VSC thresholds in logical draws when packed indirect records
+     // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
+     auto draw_weight = [](const NmCommandRecord &cmd) -> uint32_t {
+         if (cmd.opcode != NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return 1u;
+         return std::clamp(static_cast<uint32_t>(cmd.inline_args[3] >> 32), 1u, 65535u);
+     };
+     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
+@@ -2032,16 +2035,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     const uint32_t mask = bind_fb_fetch_mask(c);
+                     f.fb_mask |= mask;
+                     pipe_fb = mask != 0;
+                     continue;
+                 }
+                 case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
+                 case NM_CMD_BARRIER:
+                     if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
++                    else if (c.inline_args[0] == 0x4E4D445300000010ULL) f.has_ds_clear_seam = true;
+                     else f.general_barrier = true;
+                     break;
+                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                     f.indirect = true;
+                     [[fallthrough]];
+                 case NM_CMD_DRAW_PRIMITIVES:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+@@ -3423,16 +3427,44 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                 }
+                 return dst_writer.emit_a740_barrier(true, true, !record_only);
+             }
+             case NM_CMD_BARRIER: {
+                 BarrierOriginScope origin(dst_writer, NmBarrierOrigin::Planner);
+                 pstate.indirect_wfm_done = false;
+                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
+                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
++                if (c.inline_args[0] == 0x4E4D445300000010ULL) {
++                    const uint32_t ds_flags = static_cast<uint32_t>(c.inline_args[1] & 0x3u);
++                    const bool clr_d = (ds_flags & 1u) != 0u;
++                    const bool clr_s = (ds_flags & 2u) != 0u;
++                    const uint32_t d_bits = static_cast<uint32_t>(c.inline_args[1] >> 32u);
++                    const uint8_t s_val = static_cast<uint8_t>(c.inline_args[2] & 0xFFu);
++                    if (pstate.lrz.active || pstate.lrz.valid) {
++                        pstate.lrz.active = false;
++                        pstate.lrz.valid = false;
++                        pstate.lrz.dirty = false;
++                        pstate.lrz.last_regs_valid = false;
++                        rs = dst_writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
++                        if (rs != NM_EMIT_OK) return rs;
++                        rs = dst_writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
++                        if (rs != NM_EMIT_OK) return rs;
++                    }
++                    if (record_only) {
++                        if (pstate.binning_only) {
++                            return NM_EMIT_OK;
++                        }
++                        if (!pstate.gmem_rp || !pstate.gmem_plan) {
++                            return NM_EMIT_ERR_INVALID_ARGUMENT;
++                        }
++                        return emit_gmem_inpass_ds_clear(dst_writer, *pstate.gmem_rp, *pstate.gmem_plan,
++                                                         pstate.gmem_clip, clr_d, clr_s, d_bits, s_val);
++                    }
++                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
++                }
+                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
+                 if (!record_only) {
+                     if (fb_fetch_only) {
+                         rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+                         if (rs != NM_EMIT_OK) return rs;
+                         return dst_writer.emit_a740_fb_fetch_barrier();
+                     }
+                     rs = dst_writer.ensure_budget(80, 0, 0, NM_IB_SEG_HAS_POST_BARRIER);
+@@ -4587,16 +4619,18 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             // so GMEM FB-fetch barriers (emit_a740_gmem_fb_fetch_barrier) do not emit
+                             // redundant full-L2 CACHE_CLEAN + CP_WAIT_MEM_WRITES on every tile when the
+                             // render pass performs no UAV/image writes (e.g. 54-tile SNL / 85-tile WLE
+                             // deferred G-Buffer subpasses).
+                             body_scratch.clear_dirty_domains();
+                             body_scratch.set_pass_dirty_profile(
+                                 rp.color_count > 0u, rp.has_depth_stencil != 0u, pass_has_uav_writes);
+                             gmem_pstate = PassInnerState{};
++                            gmem_pstate.gmem_rp = &rp;
++                            gmem_pstate.gmem_plan = &plan;
+                             gmem_pstate.rt_w = rp.render_width;
+                             gmem_pstate.rt_h = rp.render_height;
+                             gmem_pstate.ds_is_s8_only =
+                                 rp.has_depth_stencil && (rp.depth_stencil.pixel_format == NM_FMT_STENCIL8);
+                             gmem_pstate.has_depth_plane =
+                                 rp.has_depth_stencil && !gmem_pstate.ds_is_s8_only;
+                             gmem_pstate.fb_load_offsets = &body_fb_load_offsets;
+                             gmem_pstate.has_stencil_plane =
+@@ -5537,16 +5571,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                         case NM_CMD_SET_BLEND_COLOR:
+                                         case NM_CMD_SET_GRAPHICS_CONSTANTS:
+                                         case NM_CMD_SET_GRAPHICS_BINDLESS:
+                                         case NM_CMD_SET_SHADER_UBO:
+                                         case NM_CMD_SET_FS_PREFETCH:
+                                         case NM_CMD_WAIT_FENCE:
+                                         case NM_CMD_SIGNAL_FENCE:
+                                         case NM_CMD_BARRIER:
++                                            if (commands[j].inline_args[0] == 0x4E4D445300000010ULL) return out;
+                                             break;
+                                         default:
+                                             return out;
+                                     }
+                                 }
+                             }
+                             if (draws == 0u || ux0 >= ux1 || uy0 >= uy1) return out;
+                             out.active = true;
+@@ -7009,22 +7044,49 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                             : ds_chk.store_action;
+                                     if (sl == NM_LOAD_ACTION_CLEAR) pass_has_any_clear = true;
+                                     if (sl == NM_LOAD_ACTION_LOAD) pass_has_any_load = true;
+                                     if (tile_att_needs_preload(st_chk, sl, ss)) {
+                                         pass_has_any_unaligned_preload = true;
+                                     }
+                                 }
+                             }
++                            bool ds_seam_blocks_empty_skip = false;
++                            if (merged.has_ds_clear_seam && rp.has_depth_stencil) {
++                                const auto &ds_c = rp.depth_stencil;
++                                const bool is_s8_c = (ds_c.pixel_format == NM_FMT_STENCIL8);
++                                const bool has_s_c = is_s8_c || (ds_c.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++                                const uint32_t sl_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
++                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u) : ds_c.load_action;
++                                const uint32_t ss_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
++                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u) : ds_c.store_action;
++                                for (uint32_t sj = ci + 1u; sj < end_ci; ++sj) {
++                                    const auto &sc = commands[sj];
++                                    if (sc.opcode == NM_CMD_BARRIER && sc.inline_args[0] == 0x4E4D445300000010ULL) {
++                                        const uint32_t fl = static_cast<uint32_t>(sc.inline_args[1] & 0x3u);
++                                        const uint32_t db = static_cast<uint32_t>(sc.inline_args[1] >> 32u);
++                                        const uint32_t sv = static_cast<uint32_t>(sc.inline_args[2] & 0xFFu);
++                                        if ((fl & 1u) != 0u && !is_s8_c && ds_c.store_action == NM_STORE_ACTION_STORE &&
++                                            (ds_c.load_action != NM_LOAD_ACTION_CLEAR || db != ds_c.clear_value[0])) {
++                                            ds_seam_blocks_empty_skip = true;
++                                        }
++                                        if ((fl & 2u) != 0u && has_s_c && ss_c == NM_STORE_ACTION_STORE &&
++                                            (sl_c != NM_LOAD_ACTION_CLEAR || sv != (rp.stencil_clear_value & 0xFFu))) {
++                                            ds_seam_blocks_empty_skip = true;
++                                        }
++                                    }
++                                }
++                            }
+                             const bool can_skip_empty_vsc_tiles =
+                                 !sDisableVscEmptyTileSkip &&
+                                 run_hw_vsc &&
+                                 writer.is_a750() &&
+                                 vsc_plan.used_pipes > 0u &&
+                                 !pass_has_any_clear &&
++                                !ds_seam_blocks_empty_skip &&
+                                 !gmem_has_oq &&
+                                 (resolve_mask == 0u);
+                             bool gmem_pass_uses_cp_blit = (rp.sample_count > 1u && resolve_mask != 0u);
+                             for (uint32_t k = 0u; k < rp.color_count && !gmem_pass_uses_cp_blit; ++k) {
+                                 const auto &att = rp.colors[k];
+                                 if (att.pixel_format == NM_FMT_NONE) continue;
+                                 const bool do_store =
+                                     (att.store_action == NM_STORE_ACTION_STORE ||
+@@ -7040,16 +7102,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                 run_hw_vsc &&
+                                 writer.is_a750() &&
+                                 vsc_plan.used_pipes > 0u &&
+                                 pass_has_any_clear &&
+                                 !gmem_has_oq &&
+                                 (resolve_mask == 0u) &&
+                                 !gmem_pass_uses_cp_blit &&
+                                 !pass_has_any_unaligned_preload &&
++                                !ds_seam_blocks_empty_skip &&
+                                 (pass_has_any_load || !has_body_fb_loads);
+                             bool is_first_tile = true;
+                             uint32_t active_tile_idx = 0u;
+                             const uint32_t prof_mid_tile_idx =
+                                 (prof_is_armed() && has_body_fb_loads && gmem_active_tiles >= 16u)
+                                     ? (gmem_active_tiles / 2u)
+                                     : UINT32_MAX;
+                             for (uint32_t ty = 0; ty < plan.tile_count_y; ++ty) {
+diff --git a/cpp/pm4-a740/src/gmem_a740.cpp b/cpp/pm4-a740/src/gmem_a740.cpp
+index 54bd9d0..87b6d2d 100644
+--- a/cpp/pm4-a740/src/gmem_a740.cpp
++++ b/cpp/pm4-a740/src/gmem_a740.cpp
+@@ -2635,16 +2635,62 @@ NmEmitStatus emit_gmem_concurrent_br_done(IbWriter &writer) {
+         static_cast<uint32_t>(CP_EVENT_WRITE7_0(
+             .event = DUMMY_EVENT,
+             .write_src = EV_WRITE_USER_32B,
+             .write_dst = EV_DST_RAM).value) |
+         CP_EVENT_WRITE7_0_INC_BR_COUNT;
+     return writer.emit_pkt7(CP_EVENT_WRITE7, &inc_br, 1);
+ }
+ 
++NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
++                                       const NmRenderPassBeginPayload &rp,
++                                       const NmA740GmemTilePlan &plan,
++                                       const NmA740GmemClipRect *clip,
++                                       bool clear_depth,
++                                       bool clear_stencil,
++                                       uint32_t clear_depth_bits,
++                                       uint8_t clear_stencil_val) {
++    if (!rp.has_depth_stencil || (!clear_depth && !clear_stencil)) {
++        return NM_EMIT_OK;
++    }
++    GmemResolveRects rects{};
++    if (!gmem_resolve_rects(rp, plan, clip, rects)) {
++        return NM_EMIT_ERR_INVALID_ARGUMENT;
++    }
++    const auto &clr = rects.clr;
++    const auto &ds = rp.depth_stencil;
++    const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
++    const bool has_stencil = is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
++    bool emitted = false;
++    NmEmitStatus st = NM_EMIT_OK;
++    if (clear_depth && !is_s8_only) {
++        uint32_t raw_d[4] = {clear_depth_bits, 0u, 0u, 0u};
++        uint32_t dvals[4]{};
++        pack_resolve_clear_color(ds.pixel_format, raw_d, dvals);
++        st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
++                                0x8u, ResolveClearAspect::Depth, dvals,
++                                clr.x0, clr.y0, clr.x2, clr.y2);
++        if (st != NM_EMIT_OK) return st;
++        emitted = true;
++    }
++    if (clear_stencil && has_stencil) {
++        const uint32_t svals[4] = {static_cast<uint32_t>(clear_stencil_val), 0u, 0u, 0u};
++        st = emit_resolve_clear(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
++                                0x9u, ResolveClearAspect::Stencil, svals,
++                                clr.x0, clr.y0, clr.x2, clr.y2);
++        if (st != NM_EMIT_OK) return st;
++        emitted = true;
++    }
++    if (emitted) {
++        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
++        if (st != NM_EMIT_OK) return st;
++    }
++    return NM_EMIT_OK;
++}
++
+ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
+                                   const NmRenderPassBeginPayload &rp,
+                                   const NmA740GmemTilePlan &plan,
+                                   uint32_t tx,
+                                   uint32_t ty,
+                                   uint32_t dynamic_reset_mask,
+                                   uint32_t fb_fetch_desc_off,
+                                   uint32_t fb_fetch_tex_count,
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 29f26cd..90c26ec 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -556,6 +556,11 @@
+@@ -586,16 +586,21 @@ enum PlannedOp {
+         invalidate_cache: bool,
+         fb_fetch_only: bool,
+         cs_scope_hint: u8,
+         cs_tex_scope: bool,
          src_stages: u32,
          dst_stages: u32,
          res_hints: u32,
-+    },
+     },
 +    GmemDsClearSeam {
 +        flags: u8,
 +        depth_bits: u32,
 +        stencil: u8,
-     },
++    },
      WriteTimestamp {
          dst: NmResourceToken,
-@@ -1171,6 +1176,7 @@
+         dst_offset: u64,
+     },
+     FenceDep(NmFenceDependency),
+     PresentScanout {
+         target: NmResourceToken,
+     },
+@@ -1213,16 +1218,17 @@ impl CommandPlan {
+                 | PlannedOp::BlitCopyTexture { .. }
+                 | PlannedOp::BlitCopyBufferToTexture { .. }
+                 | PlannedOp::BlitCopyTextureToBuffer { .. }
+                 | PlannedOp::BlitGenerateMipmaps { .. }
+                 | PlannedOp::SignalEvent { .. }
                  | PlannedOp::WaitEvent { .. }
                  | PlannedOp::FenceSync { .. }
                  | PlannedOp::ExplicitBarrier { .. }
@@ -25,11 +357,20 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                  | PlannedOp::WriteTimestamp { .. }
                  | PlannedOp::FenceDep(_)
                  | PlannedOp::PresentScanout { .. }
-@@ -4344,7 +4350,53 @@
+                 | PlannedOp::PresentDrawable { .. }
+                 | PlannedOp::UseResource { .. }
+                 | PlannedOp::SetComputeConcurrent { .. }) => op,
+             };
+             self.ops.push(shifted);
+@@ -4429,16 +4435,62 @@ impl CommandPlan {
+                     }
+                     _ => {}
+                 }
+             }
          }
          let allow_gmem_batch = (self.batch_flags & batch_flags::ALLOW_GMEM_BINNING) != 0;
          let allow_ubwc_batch = (self.batch_flags & batch_flags::ALLOW_UBWC) != 0;
-+
+ 
 +        // Prune unused render-pass visibilityResultBuffer bindings (zero active SetVisibilityResult ops).
 +        if !self.pass_visibility.is_empty() {
 +            let mut active_vis_pids: Vec<u32> = Vec::new();
@@ -63,7 +404,7 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +                    .retain(|&(pid, _, _)| active_vis_pids.contains(&pid));
 +            }
 +        }
- 
++
 +        // Phase 5B (Pre-Fusion): Cross-Pass Dead-Store Elision!
 +        // Run BEFORE Phase 5A so a dead P1 depth/stencil Store followed by P2 Clear becomes
 +        // DontCare -> Clear, unlocking A750 in-tile GMEM depth/stencil clear seam fusion!
@@ -79,7 +420,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
          // Phase 5A: Legal Intra-CB GMEM Pass Fusion!
          // Fuse immediately consecutive GMEM render passes targeting the identical attachment set,
          // dimensions, and sampleCount when P1 STOREs and P2 LOADs with zero intervening hazards,
-@@ -4369,6 +4421,7 @@
+         // shader/blit/external reads, or cross-queue events. Inserts exact Metal default state
+         // resets at every fusion seam so zero dynamic state leaks from P1 into P2.
+         if allow_gmem_batch {
+             telemetry.gmem_fused_pass_count = fuse_legal_intra_cb_gmem_passes(
+                 &mut self.ops,
+@@ -4453,16 +4505,17 @@ impl CommandPlan {
+                 pass_draw_counts,
+                 &self.pass_visibility,
+                 &self.pass_separate_stencil,
+                 self.max_ib_dwords,
+                 self.max_ib_bo_refs,
                  self.max_ib_relocs,
              );
          }
@@ -87,7 +438,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
          let validate_ubwc_usage = |desc: &NmResourceDescriptor, samples: u32| -> Result<(), PlanError> {
              if desc.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
                  if let Some(meta) = registry.explicit_ubwc(desc.token.id) {
-@@ -8942,7 +8995,29 @@
+                     if !allow_ubwc_batch
+                         || (desc.visibility.capability_flags
+                             & native_metal_schema::visibility_flags::UBWC_APPROVED_BY_BACKEND)
+                             == 0
+                         || !crate::layout::ubwc_external_scanout_ok(desc)
+@@ -9117,17 +9170,39 @@ impl CommandPlan {
+                         pass_id: cur_pass_id,
+                         resource_start: 0,
+                         resource_count: 0,
+                         payload_offset: 0,
+                         payload_bytes: 0,
                          inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
                      });
                  }
@@ -118,7 +479,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                      flush_cache,
                      invalidate_cache,
                      fb_fetch_only,
-@@ -10061,12 +10136,21 @@
+                     cs_scope_hint,
+                     cs_tex_scope,
+                     src_stages,
+                     dst_stages,
+                     res_hints,
+@@ -10236,22 +10311,31 @@ fn eval_gmem_eligible_for_fusion(
+             } else {
+                 (ds.load_action as u32, ds.store_action as u32)
+             };
+             s_load == LoadAction::Load as u32 || s_store == StoreAction::Store as u32
+         } else {
              false
          };
          let needs_io = depth_needs_io || stencil_needs_io;
@@ -146,7 +517,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
          }
          gmem_checks.push(PassGmemAttachment {
              desc: rdesc,
-@@ -10118,6 +10202,7 @@
+             needs_load: needs_io,
+             needs_store: needs_io,
+             is_cleared: false,
+             is_color: false,
+             skip_stencil_plane: false,
+@@ -10293,16 +10377,17 @@ fn try_merge_gmem_pass_descs(
+     allow_ubwc_batch: bool,
+ ) -> Option<(
+     RenderPassDescriptor,
+     u32,
+     u32,
      bool,
      Vec<(u64, u64, u64)>,
      Vec<(u64, u64, u64)>,
@@ -154,7 +535,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
  )> {
      if d1.render_width != d2.render_width
          || d1.render_height != d2.render_height
-@@ -10242,6 +10327,7 @@
+         || d1.sample_count.max(1) != d2.sample_count.max(1)
+     {
+         return None;
+     }
+     if !allow_subset_mrt && d1.color_attachments.len() != d2.color_attachments.len() {
+@@ -10417,49 +10502,67 @@ fn try_merge_gmem_pass_descs(
+             }) {
+                 return None;
+             }
+         }
+     }
  
      let mut merged_stencil_flags = 0u32;
      let mut merged_stencil_clear = d1.stencil_clear_value;
@@ -162,7 +553,12 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      let merged_ds = match (d1.depth_stencil_attachment, d2.depth_stencil_attachment) {
          (None, None) => {
              merged_stencil_clear = 0;
-@@ -10254,27 +10340,44 @@
+             None
+         }
+         (Some(ds1), Some(ds2)) => {
+             if ds1.texture != ds2.texture
+                 || ds1.resolve_texture.is_some()
+                 || ds2.resolve_texture.is_some()
              {
                  return None;
              }
@@ -224,7 +620,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                  use native_metal_schema::attachment_flags;
                  let (s_load1, s_store1) =
                      if (d1.stencil_flags & attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
-@@ -10308,6 +10411,11 @@
+                         (
+                             (d1.stencil_flags >> attachment_flags::STENCIL_LOAD_SHIFT)
+                                 & attachment_flags::STENCIL_LOAD_MASK,
+                             (d1.stencil_flags >> attachment_flags::STENCIL_STORE_SHIFT)
+                                 & attachment_flags::STENCIL_STORE_MASK,
+@@ -10483,27 +10586,35 @@ fn try_merge_gmem_pass_descs(
+                 } else if allow_subset_mrt
+                     && cur_ds_read_only
+                     && s_store1 == StoreAction::DontCare as u32
+                     && s_load2 == LoadAction::Load as u32
+                 {
                      if s_load1 == LoadAction::Load as u32 {
                          saw_store_to_load = true;
                      }
@@ -236,7 +642,11 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                  } else if !(s_store1 == StoreAction::DontCare as u32
                      && s_load2 == LoadAction::DontCare as u32)
                  {
-@@ -10319,6 +10427,9 @@
+                     return None;
+                 }
+                 merged_stencil_flags = attachment_flags::HAS_STENCIL_ACTIONS
+                     | ((s_load1 & attachment_flags::STENCIL_LOAD_MASK)
+                         << attachment_flags::STENCIL_LOAD_SHIFT)
                      | ((s_store2 & attachment_flags::STENCIL_STORE_MASK)
                          << attachment_flags::STENCIL_STORE_SHIFT);
              }
@@ -246,7 +656,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              Some(RenderPassAttachment {
                  texture: ds1.texture,
                  resolve_texture: None,
-@@ -10359,6 +10470,7 @@
+                 load_action: ds1.load_action,
+                 store_action: ds2.store_action,
+                 clear_value: ds1.clear_value,
+             })
+         }
+@@ -10534,16 +10645,17 @@ fn try_merge_gmem_pass_descs(
+     )?;
+     Some((
+         merged,
+         bin_w,
+         bin_h,
          used_subset_mrt,
          d1_only_targets,
          d2_only_targets,
@@ -254,7 +674,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      ))
  }
  
-@@ -10490,6 +10602,7 @@
+ fn pass_has_uav_write(
+     ops: &[PlannedOp],
+     arenas: &PlanArenas,
+     use_resources: Option<&[(NmResourceToken, u32)]>,
+ ) -> bool {
+@@ -10665,16 +10777,17 @@ fn estimate_fused_gmem_ib_budget(
+     arenas: &PlanArenas,
+     body_ops: &[PlannedOp],
+     extra_ops: &[PlannedOp],
+     seam_count: u64,
+     fused_pass_ids: &[u32],
      pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
      bin_w: u32,
      bin_h: u32,
@@ -262,7 +692,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      bos: &mut crate::FxHashSet<u64>,
  ) -> (u64, u64, usize, u32) {
      // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
-@@ -10642,6 +10755,9 @@
+     let mut tile_ctrl_words: u64 = 64;
+     if !bos.is_empty() {
+         bos.clear();
+     }
+     let mut relocs: u32 = 0;
+@@ -10831,16 +10944,19 @@ fn estimate_fused_gmem_ib_budget(
+                     bos.insert(buffer.id);
+                     relocs = relocs.saturating_add(1);
+                 }
+             }
+             PlannedOp::SetFsPrefetch { .. } => {
                  body_words = body_words.saturating_add(16);
                  reset_prefetch = true;
              }
@@ -272,7 +712,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              PlannedOp::DrawPrimitives { .. } => {
                  body_words = body_words.saturating_add(24);
                  seen_first_draw = true;
-@@ -10698,12 +10814,26 @@
+             }
+             PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
+                 body_words = body_words.saturating_add(32);
+                 bos.insert(index_buffer.id);
+                 relocs = relocs.saturating_add(1);
+@@ -10887,22 +11003,36 @@ fn estimate_fused_gmem_ib_budget(
+     let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
+     let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
+     let total_tiles = tile_x.saturating_mul(tile_y);
+     let tile_reset_words = (if reset_ds { 12u64 } else { 0 })
+         + (if reset_blend { 5u64 } else { 0 })
          + (if reset_bias { 10u64 } else { 0 })
          + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
          + (if reset_prefetch { 2u64 } else { 0 });
@@ -305,12 +755,20 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      (body_words, total_dwords, bos.len(), relocs)
  }
  
-@@ -10734,6 +10864,207 @@
+ #[allow(clippy::too_many_arguments)]
+ #[inline]
+ fn pass_visibility_for(
+     pass_visibility: &[(u32, NmResourceToken, VisibilityResultType)],
+     pass_id: u32,
+@@ -10925,16 +11055,217 @@ fn pass_separate_stencil_for(
+         return None;
+     }
+     pass_separate_stencil
          .iter()
          .find(|&&(pid, _)| pid == pass_id)
          .map(|&(_, att)| att)
-+}
-+
+ }
+ 
 +fn elide_dead_intra_cb_stores(
 +    ops: &[PlannedOp],
 +    arenas: &mut PlanArenas,
@@ -510,10 +968,22 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
 +            }
 +        }
 +    }
- }
- 
++}
++
  #[allow(clippy::too_many_arguments)]
-@@ -10780,8 +11111,9 @@
+ fn fuse_legal_intra_cb_gmem_passes(
+     ops: &mut Vec<PlannedOp>,
+     arenas: &mut PlanArenas,
+     registry: RegistryView<'_>,
+     chip_id: u32,
+     allow_gmem_batch: bool,
+     allow_ubwc_batch: bool,
+@@ -10969,18 +11300,19 @@ fn fuse_legal_intra_cb_gmem_passes(
+             std::env::var("NATIVE_METAL_DISABLE_SINGLE_TILE_GMEM_OPT").as_deref(),
+             Ok(v) if !v.is_empty() && v != "0"
+         )
+     });
+     // Keep fused GMEM tile-replay bodies strictly within safe op/draw AND tile-multiplied IB budgets.
      // v132b: With subset-MRT fusion enabled, raise soft caps to 1024 ops / 128 draws while
      // `estimate_fused_gmem_ib_budget` enforces exact IB dword/BO/reloc capacity.
      // Single-tile passes (tiles == 1) have 1x IB replay, so allow up to 4096 ops / 512 draws.
@@ -525,7 +995,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
      let precheck_max_ops: usize = if allow_single_tile_boost { max_fused_pass_ops * 4 } else { max_fused_pass_ops };
      let precheck_max_draws: usize = if allow_single_tile_boost { max_fused_pass_draws * 4 } else { max_fused_pass_draws };
  
-@@ -11030,6 +11362,7 @@
+     // Fast attachment-match pre-check: fusion requires an EndPass immediately followed by a
+     // described BeginPass targeting the same dimensions, sample_count, and at least one shared
+     // color/depth attachment (with non-StoreAction::DontCare/non-LoadAction::Clear compatibility).
+     // Skipping immediately when zero adjacent pairs even share a target avoids copying `ops` and
+     // calling `eval_gmem_eligible_for_fusion` across 100+ distinct UI passes in WindowServer.
+@@ -11219,16 +11551,17 @@ fn fuse_legal_intra_cb_gmem_passes(
+             let cur_desc = merged_desc.as_ref().unwrap_or(d1);
+             let Some((
+                 next_merged,
+                 bin_w,
+                 bin_h,
                  used_subset_mrt,
                  d1_only_targets,
                  d2_only_targets,
@@ -533,7 +1013,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              )) = try_merge_gmem_pass_descs(
                  cur_desc,
                  d2,
-@@ -11104,6 +11437,7 @@
+                 cur_ds_read_only,
+                 allow_subset_mrt,
+                 registry,
+                 chip_id,
+                 allow_gmem_batch,
+@@ -11293,27 +11626,35 @@ fn fuse_legal_intra_cb_gmem_passes(
+                     arenas,
+                     &out[body_start..],
+                     p2_body,
+                     1,
+                     &fused_pass_ids,
                      pass_use_resources,
                      bin_w,
                      bin_h,
@@ -541,7 +1031,11 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                      &mut budget_bos,
                  );
              if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
-@@ -11115,6 +11449,13 @@
+                 || cand_total_dw > u64::from(max_ib_dwords)
+                 || cand_bos > max_ib_bo_refs as usize
+                 || cand_relocs > max_ib_relocs
+             {
+                 fused_pass_ids.pop();
                  break;
              }
  
@@ -555,7 +1049,17 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
              // Seam state reset: restore exact Metal default render-encoder state before P2's body
              // so zero DepthStencil / BlendColor / DepthBias / CullMode / ClipMode / Viewport0 /
              // FsPrefetch state ever leaks from P1 into P2!
-@@ -12753,6 +13094,11 @@
+             let w = next_merged.render_width;
+             let h = next_merged.render_height;
+             out.push(PlannedOp::SetDepthStencilState {
+                 ds: DepthStencilState::default(),
+             });
+@@ -12942,16 +13283,21 @@ mod occlusion_query_tests {
+                         RenderMode::Gmem,
+                         0,
+                         0,
+                         false,
+                         0,
                          vis_opt,
                      )
                      .unwrap();
@@ -567,214 +1071,8 @@ Upstream-Ref: UniXNU/NativeMetal@db624fa171b0a414a6fd400b20a479749941d123
                  fplan
                      .draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0)
                      .unwrap();
---- a/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-+++ b/cpp/pm4-a740/include/pm4_a740/ib_writer.hpp
-@@ -886,6 +886,15 @@
-     uint32_t cond_start_wc = 0u;
- };
- 
-+NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
-+                                       const NmRenderPassBeginPayload &rp,
-+                                       const NmA740GmemTilePlan &plan,
-+                                       const NmA740GmemClipRect *clip,
-+                                       bool clear_depth,
-+                                       bool clear_stencil,
-+                                       uint32_t clear_depth_bits,
-+                                       uint8_t clear_stencil_val);
-+
- NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
-                                   const NmRenderPassBeginPayload &rp,
-                                   const NmA740GmemTilePlan &plan,
---- a/cpp/pm4-a740/src/gmem_a740.cpp
-+++ b/cpp/pm4-a740/src/gmem_a740.cpp
-@@ -2627,6 +2627,52 @@
-             .write_dst = EV_DST_RAM).value) |
-         CP_EVENT_WRITE7_0_INC_BR_COUNT;
-     return writer.emit_pkt7(CP_EVENT_WRITE7, &inc_br, 1);
-+}
-+
-+NmEmitStatus emit_gmem_inpass_ds_clear(IbWriter &writer,
-+                                       const NmRenderPassBeginPayload &rp,
-+                                       const NmA740GmemTilePlan &plan,
-+                                       const NmA740GmemClipRect *clip,
-+                                       bool clear_depth,
-+                                       bool clear_stencil,
-+                                       uint32_t clear_depth_bits,
-+                                       uint8_t clear_stencil_val) {
-+    if (!rp.has_depth_stencil || (!clear_depth && !clear_stencil)) {
-+        return NM_EMIT_OK;
-+    }
-+    GmemResolveRects rects{};
-+    if (!gmem_resolve_rects(rp, plan, clip, rects)) {
-+        return NM_EMIT_ERR_INVALID_ARGUMENT;
-+    }
-+    const auto &clr = rects.clr;
-+    const auto &ds = rp.depth_stencil;
-+    const bool is_s8_only = (ds.pixel_format == NM_FMT_STENCIL8);
-+    const bool has_stencil = is_s8_only || (ds.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-+    bool emitted = false;
-+    NmEmitStatus st = NM_EMIT_OK;
-+    if (clear_depth && !is_s8_only) {
-+        uint32_t raw_d[4] = {clear_depth_bits, 0u, 0u, 0u};
-+        uint32_t dvals[4]{};
-+        pack_resolve_clear_color(ds.pixel_format, raw_d, dvals);
-+        st = emit_resolve_clear(writer, ds, plan.depth_gmem_offset, rp.sample_count,
-+                                0x8u, ResolveClearAspect::Depth, dvals,
-+                                clr.x0, clr.y0, clr.x2, clr.y2);
-+        if (st != NM_EMIT_OK) return st;
-+        emitted = true;
-+    }
-+    if (clear_stencil && has_stencil) {
-+        const uint32_t svals[4] = {static_cast<uint32_t>(clear_stencil_val), 0u, 0u, 0u};
-+        st = emit_resolve_clear(writer, ds, plan.stencil_gmem_offset, rp.sample_count,
-+                                0x9u, ResolveClearAspect::Stencil, svals,
-+                                clr.x0, clr.y0, clr.x2, clr.y2);
-+        if (st != NM_EMIT_OK) return st;
-+        emitted = true;
-+    }
-+    if (emitted) {
-+        st = emit_event_write7(writer, CCU_END_RESOLVE_GROUP);
-+        if (st != NM_EMIT_OK) return st;
-+    }
-+    return NM_EMIT_OK;
- }
- 
- NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
---- a/cpp/pm4-a740/src/emitter.cpp
-+++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -1447,6 +1447,9 @@
-         std::vector<uint32_t> *fb_load_offsets = nullptr;
-         bool indirect_wfm_done = false;
-         bool binning_only = false;
-+        const NmRenderPassBeginPayload *gmem_rp = nullptr;
-+        const NmA740GmemTilePlan *gmem_plan = nullptr;
-+        const NmA740GmemClipRect *gmem_clip = nullptr;
-         NmSysmemLrzState lrz{};
-         bool depth_written_in_pass = false;
-         bool pipe_has_a2c_or_sample_shading = false;
-@@ -1976,7 +1979,7 @@
-             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: return 38u;
-             case NM_CMD_WAIT_FENCE:
-             case NM_CMD_SIGNAL_FENCE:
--            case NM_CMD_BARRIER: return 32u;
-+            case NM_CMD_BARRIER: return (c.inline_args[0] == 0x4E4D445300000010ULL) ? 64u : 32u;
-             default: return 16u;
-         }
-     };
-@@ -1987,7 +1990,7 @@
-     struct PassFacts {
-         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
-         uint64_t sys_words;
--        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
-+        bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind, has_ds_clear_seam;
-     };
-     // Keep GMEM/VSC thresholds in logical draws when packed indirect records
-     // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
-@@ -2019,6 +2022,7 @@
-                 case NM_CMD_SET_VIEWPORT_SCISSOR: f.scissor = true; continue;
-                 case NM_CMD_BARRIER:
-                     if (c.inline_args[0] == 1 && !c.inline_args[1]) ++f.fb_barriers;
-+                    else if (c.inline_args[0] == 0x4E4D445300000010ULL) f.has_ds_clear_seam = true;
-                     else f.general_barrier = true;
-                     break;
-                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
-@@ -3410,6 +3414,34 @@
-                 pstate.indirect_wfm_done = false;
-                 const bool flush = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0;
-                 const bool inv = (c.flags & NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE) != 0;
-+                if (c.inline_args[0] == 0x4E4D445300000010ULL) {
-+                    const uint32_t ds_flags = static_cast<uint32_t>(c.inline_args[1] & 0x3u);
-+                    const bool clr_d = (ds_flags & 1u) != 0u;
-+                    const bool clr_s = (ds_flags & 2u) != 0u;
-+                    const uint32_t d_bits = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-+                    const uint8_t s_val = static_cast<uint8_t>(c.inline_args[2] & 0xFFu);
-+                    if (pstate.lrz.active || pstate.lrz.valid) {
-+                        pstate.lrz.active = false;
-+                        pstate.lrz.valid = false;
-+                        pstate.lrz.dirty = false;
-+                        pstate.lrz.last_regs_valid = false;
-+                        rs = dst_writer.emit_reg32(GRAS_LRZ_CNTL(A7XX, .enable = false));
-+                        if (rs != NM_EMIT_OK) return rs;
-+                        rs = dst_writer.emit_reg32(A6XX_RB_LRZ_CNTL(.enable = false));
-+                        if (rs != NM_EMIT_OK) return rs;
-+                    }
-+                    if (record_only) {
-+                        if (pstate.binning_only) {
-+                            return NM_EMIT_OK;
-+                        }
-+                        if (!pstate.gmem_rp || !pstate.gmem_plan) {
-+                            return NM_EMIT_ERR_INVALID_ARGUMENT;
-+                        }
-+                        return emit_gmem_inpass_ds_clear(dst_writer, *pstate.gmem_rp, *pstate.gmem_plan,
-+                                                         pstate.gmem_clip, clr_d, clr_s, d_bits, s_val);
-+                    }
-+                    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-+                }
-                 const bool fb_fetch_only = (c.inline_args[0] == 1ULL && c.inline_args[1] == 0ULL);
-                 if (!record_only) {
-                     if (fb_fetch_only) {
-@@ -4574,6 +4606,8 @@
-                             body_scratch.set_pass_dirty_profile(
-                                 rp.color_count > 0u, rp.has_depth_stencil != 0u, pass_has_uav_writes);
-                             gmem_pstate = PassInnerState{};
-+                            gmem_pstate.gmem_rp = &rp;
-+                            gmem_pstate.gmem_plan = &plan;
-                             gmem_pstate.rt_w = rp.render_width;
-                             gmem_pstate.rt_h = rp.render_height;
-                             gmem_pstate.ds_is_s8_only =
-@@ -5524,6 +5558,7 @@
-                                         case NM_CMD_WAIT_FENCE:
-                                         case NM_CMD_SIGNAL_FENCE:
-                                         case NM_CMD_BARRIER:
-+                                            if (commands[j].inline_args[0] == 0x4E4D445300000010ULL) return out;
-                                             break;
-                                         default:
-                                             return out;
-@@ -6996,12 +7031,39 @@
-                                     }
-                                 }
-                             }
-+                            bool ds_seam_blocks_empty_skip = false;
-+                            if (merged.has_ds_clear_seam && rp.has_depth_stencil) {
-+                                const auto &ds_c = rp.depth_stencil;
-+                                const bool is_s8_c = (ds_c.pixel_format == NM_FMT_STENCIL8);
-+                                const bool has_s_c = is_s8_c || (ds_c.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-+                                const uint32_t sl_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
-+                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_LOAD_SHIFT) & 0x3u) : ds_c.load_action;
-+                                const uint32_t ss_c = (ds_c.flags & NM_ATT_FLAG_HAS_STENCIL_ACTIONS)
-+                                    ? ((ds_c.flags >> NM_ATT_FLAG_STENCIL_STORE_SHIFT) & 0x3u) : ds_c.store_action;
-+                                for (uint32_t sj = ci + 1u; sj < end_ci; ++sj) {
-+                                    const auto &sc = commands[sj];
-+                                    if (sc.opcode == NM_CMD_BARRIER && sc.inline_args[0] == 0x4E4D445300000010ULL) {
-+                                        const uint32_t fl = static_cast<uint32_t>(sc.inline_args[1] & 0x3u);
-+                                        const uint32_t db = static_cast<uint32_t>(sc.inline_args[1] >> 32u);
-+                                        const uint32_t sv = static_cast<uint32_t>(sc.inline_args[2] & 0xFFu);
-+                                        if ((fl & 1u) != 0u && !is_s8_c && ds_c.store_action == NM_STORE_ACTION_STORE &&
-+                                            (ds_c.load_action != NM_LOAD_ACTION_CLEAR || db != ds_c.clear_value[0])) {
-+                                            ds_seam_blocks_empty_skip = true;
-+                                        }
-+                                        if ((fl & 2u) != 0u && has_s_c && ss_c == NM_STORE_ACTION_STORE &&
-+                                            (sl_c != NM_LOAD_ACTION_CLEAR || sv != (rp.stencil_clear_value & 0xFFu))) {
-+                                            ds_seam_blocks_empty_skip = true;
-+                                        }
-+                                    }
-+                                }
-+                            }
-                             const bool can_skip_empty_vsc_tiles =
-                                 !sDisableVscEmptyTileSkip &&
-                                 run_hw_vsc &&
-                                 writer.is_a750() &&
-                                 vsc_plan.used_pipes > 0u &&
-                                 !pass_has_any_clear &&
-+                                !ds_seam_blocks_empty_skip &&
-                                 !gmem_has_oq &&
-                                 (resolve_mask == 0u);
-                             bool gmem_pass_uses_cp_blit = (rp.sample_count > 1u && resolve_mask != 0u);
-@@ -7027,6 +7089,7 @@
-                                 (resolve_mask == 0u) &&
-                                 !gmem_pass_uses_cp_blit &&
-                                 !pass_has_any_unaligned_preload &&
-+                                !ds_seam_blocks_empty_skip &&
-                                 (pass_has_any_load || !has_body_fb_loads);
-                             bool is_first_tile = true;
-                             uint32_t active_tile_idx = 0u;
+                 fplan.end_render_pass().unwrap();
+             }
+             let mut fcache = CacheOwnershipTracker::default();
+             let ffrozen = fplan.freeze_to_batch_inprocess(&reg, &mut fcache, 1).unwrap();
+             assert_eq!(ffrozen.telemetry.gmem_fused_pass_count, 0);

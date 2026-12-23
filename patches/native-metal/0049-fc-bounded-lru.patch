@@ -1,10 +1,16 @@
+diff --git a/cpp/air-to-nir/src/air_to_nir_cabi.cpp b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+index a3ba826..722c22c 100644
 --- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
 +++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
-@@ -259,6 +259,196 @@
+@@ -255,16 +255,206 @@ struct NmAirCompiler {
+     struct ir3_compiler *ir3_safe = nullptr;
+     struct ir3_compiler *ir3_gfx = nullptr;
+     struct ir3_compiler *ir3_gfx_safe = nullptr;
+     struct ir3_compiler *ir3_nosalu = nullptr;
      struct ir3_compiler *ir3_nosalu_safe = nullptr;
  #endif
  };
-+
+ 
 +// P16 function constants
 +#define P16_FC_MODE 2
 +#define P16_FC_LOG 0
@@ -194,10 +200,21 @@
 +
 +} // namespace p16_fc
 +} // namespace
- 
++
  extern "C" {
  
-@@ -782,68 +972,38 @@
+ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
+     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+     *out_compiler = nullptr;
+     if (chip_id != NM_AIR_CHIP_ADRENO_740 && chip_id != NM_AIR_CHIP_ADRENO_750) {
+         return NM_AIR_ERR_UNSUPPORTED_CHIP;
+     }
+@@ -807,78 +997,48 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
+             return NM_AIR_ERR_INVALID_BITCODE;
+         }
+         bc_ptr = fe->bitcode_ptr;
+         bc_size = fe->bitcode_size;
+     } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
          return NM_AIR_ERR_INVALID_MTLB;
      }
  
@@ -248,7 +265,7 @@
              return NM_AIR_OK;
          }
 -    }
--
+ 
 -    nm::air::AirModule mod;
 -    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
 -        return NM_AIR_ERR_INVALID_BITCODE;
@@ -256,7 +273,11 @@
 -    if (!nm::air::parse_air_metadata(mod, err)) {
 -        return NM_AIR_ERR_INVALID_BITCODE;
 -    }
--
++        auto *arr = static_cast<NmAirFuncConstInfo *>(
++            std::calloc(built.size(), sizeof(NmAirFuncConstInfo)));
++        if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
++        std::memcpy(arr, built.data(), built.size() * sizeof(NmAirFuncConstInfo));
+ 
 -    std::vector<NmAirFuncConstInfo> built(mod.func_constants.size());
 -    for (size_t i = 0; i < mod.func_constants.size(); ++i) {
 -        const auto &fc = mod.func_constants[i];
@@ -272,12 +293,6 @@
 -        fc_cache.map.emplace(std::move(fc_key), built);
 -    }
 -    if (built.empty()) {
-+
-+        auto *arr = static_cast<NmAirFuncConstInfo *>(
-+            std::calloc(built.size(), sizeof(NmAirFuncConstInfo)));
-+        if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
-+        std::memcpy(arr, built.data(), built.size() * sizeof(NmAirFuncConstInfo));
-+
 +        *out_fcs = arr;
 +        *out_count = static_cast<uint32_t>(built.size());
          return NM_AIR_OK;
@@ -295,3 +310,8 @@
  }
  
  void nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs) {
+     std::free(fcs);
+ }
+ 
+ } // extern "C"
+ 

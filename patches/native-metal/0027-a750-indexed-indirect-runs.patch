@@ -1,11 +1,123 @@
-Subject: [TB710FU] Batch adjacent A750 indexed indirect draws with identical state
-
-Origin-Commit: 257eb823dc653e954aba42d34d1c95bfffd1a678
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 508cc25..471e56a 100644
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -2002,16 +2002,22 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+     // Scan one validated pass once, including the budget needed on a
+     // GMEM -> SYSMEM demotion. Fused passes must re-evaluate framebuffer
+     // reads across the removed seams, not reuse the first pass's flags.
+     struct PassFacts {
+         uint32_t end, first_work, last_work, draws, fb_mask, fb_barriers;
+         uint64_t sys_words;
+         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
+     };
++    // Keep GMEM/VSC thresholds in logical draws when packed indirect records
++    // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
++    auto draw_weight = [](const NmCommandRecord &cmd) -> uint32_t {
++        if (cmd.opcode != NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return 1u;
++        return std::clamp(static_cast<uint32_t>(cmd.inline_args[3] >> 32), 1u, 65535u);
++    };
+     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
+         PassFacts f{};
+         f.end = limit;
+         f.last_work = begin;
+         bool pipe_fb = false;
+         for (uint32_t j = begin + 1; j < limit; ++j) {
+             const auto &c = commands[j];
+             if (c.opcode == NM_CMD_END_PASS || c.opcode == NM_CMD_BEGIN_PASS) {
+@@ -2035,17 +2041,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                     break;
+                 case NM_CMD_DRAW_PRIMITIVES_INDIRECT:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT:
+                     f.indirect = true;
+                     [[fallthrough]];
+                 case NM_CMD_DRAW_PRIMITIVES:
+                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
+                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
+-                    ++f.draws;
++                    f.draws = std::min(65535u, f.draws + draw_weight(c));
+                     break;
+                 case NM_CMD_WRITE_TIMESTAMP: break;
+                 default: continue;
+             }
+             if (!f.first_work) f.first_work = j;
+             f.last_work = j;
+         }
+         if (!f.first_work) f.first_work = f.end;
+@@ -3381,17 +3387,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                      pstate.last_pr_en != pr_enable ||
+                                      (pr_enable && pstate.last_pr_idx != eff_pr_idx);
+                 pstate.last_pr_valid = true;
+                 pstate.last_pr_en = pr_enable;
+                 if (pr_enable) pstate.last_pr_idx = eff_pr_idx;
+                 pstate.last_vfd_idx_valid = false;
+                 pstate.last_vfd_inst_valid = false;
+                 pstate.last_vs_dp_valid = false;
+-                if (prof_is_armed()) pstate.dstat.draws++;
++                if (prof_is_armed()) pstate.dstat.draws = std::min(65535u, pstate.dstat.draws + draw_weight(c));
+                 return emit_draw_indexed_primitives_indirect(
+                     dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
+                     pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
+             }
+             case NM_CMD_WAIT_FENCE:
+             case NM_CMD_SIGNAL_FENCE: {
+                 BarrierOriginScope origin(dst_writer, NmBarrierOrigin::Fence);
+                 if (pstate.binning_only) {
+@@ -5062,18 +5068,23 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     if (range_overlaps_any(c.inline_args[0], c.inline_args[4] ? c.inline_args[4] : 1ULL, ranges)) {
+                                         return true;
+                                     }
+                                 } else if (c.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT) {
+                                     if (range_overlaps_any(c.inline_args[0], 16ULL, ranges)) {
+                                         return true;
+                                     }
+                                 } else if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+-                                    if (range_overlaps_any(c.inline_args[0], 16ULL, ranges) ||
+-                                        range_overlaps_any(c.inline_args[1], 20ULL, ranges)) {
++                                    const uint64_t count = c.inline_args[3] >> 32;
++                                    const uint64_t stride = static_cast<uint32_t>(c.inline_args[4]);
++                                    const uint64_t bytes = count ? (count - 1ULL) * stride + 20ULL : 20ULL;
++                                    const uint64_t elem = (c.inline_args[2] >> 32) == NM_INDEX_TYPE_UINT32 ? 4ULL : 2ULL;
++                                    const uint64_t ib_bytes = static_cast<uint32_t>(c.inline_args[3]) * elem;
++                                    if (range_overlaps_any(c.inline_args[0], std::max<uint64_t>(ib_bytes, 16ULL), ranges) ||
++                                        range_overlaps_any(c.inline_args[1], bytes, ranges)) {
+                                         return true;
+                                     }
+                                 }
+                             }
+                             return false;
+                         };
+ 
+                         auto att_geom_eq = [](const NmRenderPassAttachmentDesc &a,
+@@ -7823,17 +7834,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+             case NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
+                 if (prof_is_armed() && t_prof.open_sysmem_idx >= 0 &&
+                     static_cast<size_t>(t_prof.open_sysmem_idx) < t_prof.entries.size() &&
+                     (cmd.opcode == NM_CMD_DRAW_PRIMITIVES ||
+                      cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                      cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
+                      cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
+                     auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
+-                    if (d < 65535u) d++;
++                    d = static_cast<uint16_t>(std::min<uint32_t>(65535u, d + draw_weight(cmd)));
+                 }
+                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
+                 if (st != NM_EMIT_OK) return st;
+                 break;
+             }
+ 
+             case NM_CMD_SET_COMPUTE_BINDLESS: {
+                 const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index d5a796c..e32c1a9 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -4701,7 +4701,15 @@ impl CommandPlan {
+@@ -4696,17 +4696,25 @@ impl CommandPlan {
+                         expected_va: owner_desc.gpu_addr.va,
+                         access_flags: ACCESS_WRITE,
+                         reserved: 0,
+                     });
+                 }
                  Ok(true)
              };
  
@@ -21,7 +133,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
              if in_concurrent_compute
                  && !matches!(
                      op,
-@@ -4743,6 +4751,16 @@ impl CommandPlan {
+                     PlannedOp::SetComputeConcurrent { .. }
+                         | PlannedOp::BindComputePipeline { .. }
+                         | PlannedOp::SetComputeBindless { .. }
+                         | PlannedOp::DispatchCompute { .. }
+                         | PlannedOp::DispatchComputeIndirect { .. }
+@@ -4738,16 +4746,26 @@ impl CommandPlan {
+                 } => {
+                     cur_pass_id = pass_id;
+                     cur_pass_unsplittable = unsplittable;
+                     cur_pass_vis_buf_size = 0;
+                     if !pass_read_synced.is_empty() {
                          pass_read_synced.clear();
                      }
                      let vis_entry = pass_visibility_for(pass_visibility, pass_id);
@@ -38,7 +160,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
                      let sep_stencil_entry = pass_separate_stencil_for(pass_separate_stencil, pass_id);
                      let mut pay_off = 0u32;
                      let mut pay_len = 0u32;
-@@ -6436,6 +6454,11 @@ impl CommandPlan {
+                     att_relocs.clear();
+                     let mut vis_buf_va = 0u64;
+                     let mut vis_buf_size = 0u64;
+                     let mut vis_flag_bit = 0u64;
+                     let mut vis_reloc: Option<(u32, u64, u32)> = None;
+@@ -6431,16 +6449,21 @@ impl CommandPlan {
+                             *fill_mode,
+                             Some((*cull_mode, *front_facing_cw)),
+                             prebuilt.sds_va,
+                             prebuilt.sds_dwords,
+                             prebuilt.bin_sds_dwords,
                              prebuilt.sds_bo,
                          ),
                      };
@@ -50,7 +182,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
                      let vs_idx = ensure_res(pso.vs_shader, &mut resources, res_index_by_id)?;
                      let fs_idx = ensure_res(pso.fs_shader, &mut resources, res_index_by_id)?;
                      let vs_desc = resources[vs_idx as usize];
-@@ -7455,6 +7478,30 @@ impl CommandPlan {
+                     let fs_desc = resources[fs_idx as usize];
+                     let vs_va = vs_desc.gpu_addr.va.checked_add(pso.vs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                     let fs_va = fs_desc.gpu_addr.va.checked_add(pso.fs_offset).ok_or(EmitStatus::BoundsOverflow)?;
+                     if pso.vs_offset > vs_desc.gpu_addr.size_bytes || pso.fs_offset > fs_desc.gpu_addr.size_bytes {
+                         return Err(EmitStatus::BoundsOverflow.into());
+@@ -7450,16 +7473,40 @@ impl CommandPlan {
+                     index_type,
+                     indirect_buffer,
+                     indirect_offset,
+                     draw_count,
+                     stride,
                      prim_restart_flags,
                      prim_restart_index,
                  } => {
@@ -81,7 +223,17 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
                      let ib_idx = ensure_res(index_buffer, &mut resources, res_index_by_id)?;
                      let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                      let ib_desc = resources[ib_idx as usize];
-@@ -12283,6 +12330,57 @@ mod plan_arena_tests {
+                     let ind_desc = resources[ind_idx as usize];
+                     let elem_bytes = match index_type {
+                         IndexType::UInt16 => 2u64,
+                         IndexType::UInt32 => 4u64,
+                     };
+@@ -12278,16 +12325,67 @@ mod plan_arena_tests {
+         CommandPlan::new(
+             7,
+             BackendKind::XnuAdreno,
+             0,
+             batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING,
          )
      }
  
@@ -139,61 +291,8 @@ Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
      #[test]
      fn planned_op_is_a_small_copy_record() {
          fn assert_copy<T: Copy>() {}
---- a/cpp/pm4-a740/src/emitter.cpp
-+++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -2007,6 +2007,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-         uint64_t sys_words;
-         bool indirect, scissor, general_barrier, fb_before_barrier, has_pipe_bind;
-     };
-+    // Keep GMEM/VSC thresholds in logical draws when packed indirect records
-+    // share one packet. Saturate at the profiler's 16-bit limit, above all VSC thresholds.
-+    auto draw_weight = [](const NmCommandRecord &cmd) -> uint32_t {
-+        if (cmd.opcode != NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) return 1u;
-+        return std::clamp(static_cast<uint32_t>(cmd.inline_args[3] >> 32), 1u, 65535u);
-+    };
-     auto inspect_pass = [&](uint32_t begin, uint32_t limit, bool fused) -> PassFacts {
-         PassFacts f{};
-         f.end = limit;
-@@ -2040,7 +2046,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                 case NM_CMD_DRAW_PRIMITIVES:
-                 case NM_CMD_DRAW_INDEXED_PRIMITIVES:
-                     if (pipe_fb && !f.fb_barriers) f.fb_before_barrier = true;
--                    ++f.draws;
-+                    f.draws = std::min(65535u, f.draws + draw_weight(c));
-                     break;
-                 case NM_CMD_WRITE_TIMESTAMP: break;
-                 default: continue;
-@@ -3386,7 +3392,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                 pstate.last_vfd_idx_valid = false;
-                 pstate.last_vfd_inst_valid = false;
-                 pstate.last_vs_dp_valid = false;
--                if (prof_is_armed()) pstate.dstat.draws++;
-+                if (prof_is_armed()) pstate.dstat.draws = std::min(65535u, pstate.dstat.draws + draw_weight(c));
-                 return emit_draw_indexed_primitives_indirect(
-                     dst_writer, prim_type, idx_va, idx_type, max_indices, indirect_va, draw_count, stride, dst_off,
-                     pr_enable, pr_has_custom, pr_custom_idx, need_wfm, emit_pr);
-@@ -5067,8 +5073,13 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                                         return true;
-                                     }
-                                 } else if (c.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
--                                    if (range_overlaps_any(c.inline_args[0], 16ULL, ranges) ||
--                                        range_overlaps_any(c.inline_args[1], 20ULL, ranges)) {
-+                                    const uint64_t count = c.inline_args[3] >> 32;
-+                                    const uint64_t stride = static_cast<uint32_t>(c.inline_args[4]);
-+                                    const uint64_t bytes = count ? (count - 1ULL) * stride + 20ULL : 20ULL;
-+                                    const uint64_t elem = (c.inline_args[2] >> 32) == NM_INDEX_TYPE_UINT32 ? 4ULL : 2ULL;
-+                                    const uint64_t ib_bytes = static_cast<uint32_t>(c.inline_args[3]) * elem;
-+                                    if (range_overlaps_any(c.inline_args[0], std::max<uint64_t>(ib_bytes, 16ULL), ranges) ||
-+                                        range_overlaps_any(c.inline_args[1], bytes, ranges)) {
-                                         return true;
-                                     }
-                                 }
-@@ -7828,7 +7839,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
-                      cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT ||
-                      cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT)) {
-                     auto &d = t_prof.entries[static_cast<size_t>(t_prof.open_sysmem_idx)].draws;
--                    if (d < 65535u) d++;
-+                    d = static_cast<uint16_t>(std::min<uint32_t>(65535u, d + draw_weight(cmd)));
-                 }
-                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
-                 if (st != NM_EMIT_OK) return st;
+         assert_copy::<PlannedOp>();
+         // Large payloads (pipelines, pass descriptors) live in the plan's arenas.
+         assert!(core::mem::size_of::<PlannedOp>() <= 128, "{}", core::mem::size_of::<PlannedOp>());
+     }
+ 

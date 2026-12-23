@@ -1,11 +1,13 @@
-Subject: [TB710FU] Size inline framebuffer loads consistently with packet emission
-
-Origin-Commit: cde8596ce58331cbe1a60ba5de247e6a325f477c
-Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
-
+diff --git a/cpp/pm4-a740/src/emitter.cpp b/cpp/pm4-a740/src/emitter.cpp
+index 471e56a..b874f51 100644
 --- a/cpp/pm4-a740/src/emitter.cpp
 +++ b/cpp/pm4-a740/src/emitter.cpp
-@@ -5747,6 +5747,16 @@
+@@ -5793,31 +5793,37 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             return chunks;
+                         };
+                         static const bool sDisableInlineIb2FbLoad = []() {
+                             const char *e = getenv("NATIVE_METAL_DISABLE_INLINE_FB_LOAD");
+                             return e && e[0] != '\0' && e[0] != '0';
                          }();
                          // Account for the per-tile OPT-NM1 flush + SB6_FS_TEX load(s) and the 64B-aligned
                          // descriptor block in the IB2 tail.
@@ -22,7 +24,8 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                          auto add_gmem_fb_fetch_budget = [&](GmemBudget &b, uint64_t fb_desc_dw) {
                              const uint64_t tiles = static_cast<uint64_t>(gmem_active_tiles);
                              if (body_fb_load_offsets.empty()) {
-@@ -5755,13 +5765,9 @@
+                                 // One load at tile begin (FB-fetch barrier without FB-fetch pipelines):
+                                 // flush + load ~24 dw/tile.
                                  b.ib1_words += tiles * 24ULL;
                                  b.ib2_words = ((b.ib2_words + 15ULL) & ~15ULL) + fb_desc_dw;
                              } else if (!sDisableInlineIb2FbLoad && b.use_ib2 &&
@@ -39,7 +42,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                  b.ib1_words += tiles * 8ULL;
                                  b.ib2_words = ((merged_dw + 15ULL) & ~15ULL) + fb_desc_dw + 16ULL;
                              } else {
-@@ -6500,8 +6506,7 @@
+                                 // Split body: per tile 8 dw flush, each piece as a 4 dw IB2 call or
+                                 // inline, and a 10 dw load after each framebuffer-fetch bind. This
+                                 // replaces the unsplit body's per-tile cost and IB2 block.
+                                 const uint64_t old_body_ib1 =
+                                     b.use_ib2 ? 4ULL : static_cast<uint64_t>(body_batch.words.size());
+@@ -6546,18 +6552,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+ 
+                             const bool gmem_has_oq = !cur_pass_oq.slots.empty();
+                             const bool has_body_fb_loads =
+                                 gmem_fb_tex_count > 0u && !body_fb_load_offsets.empty();
+                             const bool inline_ib2_fb_load =
                                  !sDisableInlineIb2FbLoad &&
                                  has_body_fb_loads &&
                                  gmem_budget.use_ib2 &&
@@ -49,7 +62,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                              const bool split_body_for_fb_load =
                                  has_body_fb_loads && !inline_ib2_fb_load;
                              // v273: When subpass 0 has ZERO framebuffer-fetch draws and an explicit
-@@ -6626,7 +6631,7 @@
+                             // FB-fetch barrier precedes the first FB-fetch draw (e.g. deferred
+                             // G-buffer + lighting passes in WLE/SNL), defer CCU_RESOLVE_CLEAN +
+                             // UCHE invalidate + WFI from emit_gmem_tile_begin into the mid-pass
+                             // emit_a740_gmem_fb_fetch_barrier(). This restores full concurrent tile
+                             // resolve/unresolve overlap (CONCURRENT_RESOLVE_MODE_2) across tiles!
+@@ -6672,17 +6677,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                             std::vector<GmemBodyChunk> body_chunks;
+                             std::vector<uint32_t> inline_fb_va_word_indices;
+                             if (inline_ib2_fb_load) {
+                                 // Emit exact 9-dword sequence matching IbWriter::emit_fs_tex_indirect_load:
+                                 //   [0..3] CP_LOAD_STATE6_FRAG(SB6_FS_TEX, SS6_INDIRECT, num_tex, va_lo, va_hi)
                                  //   [4..6] PKT4(REG_A6XX_SP_PS_TEXMEMOBJ_BASE, va_lo, va_hi)
                                  //   [7..8] PKT4(REG_A6XX_SP_PS_TSIZE, num_tex)
                                  std::vector<uint32_t> merged_body;
@@ -58,7 +81,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                  inline_fb_va_word_indices.reserve(body_fb_load_offsets.size() * 2u);
                                  const uint32_t load_pkt7_hdr =
                                      pm4_pkt7_hdr(static_cast<uint8_t>(CP_LOAD_STATE6_FRAG), 3u);
-@@ -6668,7 +6673,7 @@
+                                 const uint32_t load_state0 =
+                                     CP_LOAD_STATE6_0_DST_OFF(0u) |
+                                     CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+                                     CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
+                                     CP_LOAD_STATE6_0_STATE_BLOCK(SB6_FS_TEX) |
+@@ -6714,17 +6719,17 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
+                                     merged_body.push_back(0u);
+                                     merged_body.push_back(0u);
+                                     merged_body.push_back(base_pkt4_hdr);
+                                     inline_fb_va_word_indices.push_back(static_cast<uint32_t>(merged_body.size()));
+                                     merged_body.push_back(0u);
                                      merged_body.push_back(0u);
                                      merged_body.push_back(tsize_pkt4_hdr);
                                      merged_body.push_back(tsize_val);
@@ -67,3 +100,8 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                      cursor = off;
                                  }
                                  if (cursor < body_word_count) {
+                                     merged_body.insert(merged_body.end(),
+                                                        body_batch.words.begin() + cursor,
+                                                        body_batch.words.end());
+                                 }
+                                 while (sds_pi < body_sds_ctx.patches.size()) {

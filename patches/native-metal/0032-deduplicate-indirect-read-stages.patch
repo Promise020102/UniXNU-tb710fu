@@ -1,11 +1,13 @@
-Subject: [TB710FU] Keep separate index and parameter read caches during barrier planning
-
-Origin-Commit: 131520c61ef4030ccf385ba01cc0b2fa4b05a109
-Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
-
+diff --git a/rust/metal-plan/src/batch_builder.rs b/rust/metal-plan/src/batch_builder.rs
+index 78607b6..29f26cd 100644
 --- a/rust/metal-plan/src/batch_builder.rs
 +++ b/rust/metal-plan/src/batch_builder.rs
-@@ -5067,7 +5067,11 @@
+@@ -5157,17 +5157,21 @@ impl CommandPlan {
+                                 }
+                             }
+                             if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                 for &(utok, uacc) in used {
+                                     let (acc, stg) = decode_use_resource_stages(uacc);
                                      add_hoist(utok, stg, acc);
                                  }
                              }
@@ -17,7 +19,17 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                              for inner in &self.ops[op_idx + 1..] {
                                  match inner {
                                      PlannedOp::EndPass { .. }
-@@ -5109,25 +5113,25 @@
+                                     | PlannedOp::BeginPass { .. } => {
+                                         break;
+                                     }
+                                     PlannedOp::SetVertexBuffers { bindings, .. } => {
+                                         for b in bindings.of(&arenas.vb_bindings) {
+@@ -5199,35 +5203,35 @@ impl CommandPlan {
+                                         };
+                                         add_hoist(*buffer, ubo_stage, ACCESS_READ);
+                                     }
+                                     PlannedOp::SetGraphicsConstantsIndirect { buffer, .. } => {
+                                         // CP_LOAD_STATE6 SS6_INDIRECT reads constants via CP/HLSQ
                                          // from DDR (bypassing dirty L2 UCHE writes).
                                          add_hoist(*buffer, stage_mask::ALL_COMMANDS, ACCESS_READ);
                                      }
@@ -56,10 +68,21 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
                                      }
                                      _ => {}
                                  }
-@@ -12264,6 +12268,59 @@
+                             }
+                             if !hoist_att_domains.is_empty() {
+                                 hoist_targets.retain(|&(tok, _, _)| {
+                                     let tok_dom = registry.alias_domain(tok);
+                                     !hoist_att_domains.iter().any(|&(att_tok, att_dom)| {
+@@ -12452,16 +12456,69 @@ mod plan_arena_tests {
+         unknown.begin_render_pass(false).unwrap();
+         assert!(unknown.a750_may_need_vsc());
+         let mut large = new_plan();
+         begin(&mut large);
+         for _ in 0..64 { large.set_blend_color([0.0; 4]).unwrap(); }
+         assert!(large.a750_may_need_vsc());
      }
-
-     #[test]
+ 
++    #[test]
 +    fn repeated_indirect_reads_hoist_prior_writes_for_each_role() {
 +        let (reg, t) = setup();
 +        for (write_ib, write_args, shared, switch_roles, dst) in [
@@ -112,7 +135,11 @@ Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
 +        }
 +    }
 +
-+    #[test]
+     #[test]
      fn planned_op_is_a_small_copy_record() {
          fn assert_copy<T: Copy>() {}
          assert_copy::<PlannedOp>();
+         // Large payloads (pipelines, pass descriptors) live in the plan's arenas.
+         assert!(core::mem::size_of::<PlannedOp>() <= 128, "{}", core::mem::size_of::<PlannedOp>());
+     }
+ 

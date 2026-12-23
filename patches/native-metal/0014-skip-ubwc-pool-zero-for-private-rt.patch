@@ -1,6 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e1207b0..8ed131c 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -39835,9 +39835,10 @@
+@@ -39830,19 +39830,20 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
+                        pixelFormat:fmt
+                              width:(uint32_t)desc.width
+                             height:(uint32_t)desc.height
+                        strideBytes:ubwc.pixel_pitch
+                        sampleCount:(uint32_t)sampleCount
                       requireCpuPtr:!ubwcNoCpuMap
                             outInfo:&info
                            outEpoch:&poolEpoch]) {
@@ -14,3 +21,8 @@
                  const uint64_t zeroBytes = (info.size_bytes != 0ULL && info.size_bytes < ubwc.total_bo_bytes)
                      ? info.size_bytes
                      : ubwc.total_bo_bytes;
+                 memset(info.cpu_ptr, 0, (size_t)zeroBytes);
+             }
+             // #910 invariant: Re-init UBWC 4.0 flag plane to 0x1F before reusing a pooled UBWC BO!
+             if (nm_v2_resource_reset_ubwc_flags(st->_dev, info.token_id, info.token_generation,
+                                                 info.token_kind, info.token_flags,

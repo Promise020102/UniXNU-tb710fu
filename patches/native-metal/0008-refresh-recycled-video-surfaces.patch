@@ -1,6 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 9344b12..e1207b0 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -6678,10 +6678,24 @@
+@@ -6673,20 +6673,34 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+                 [self _reapPendingDestroyIoSurfaceRoots];
+                 [_ioSurfaceRootCond lock];
+                 continue;
+             }
+             [_ioSurfaceRootCond unlock];
              if (outRc) *outRc = NM_V2_ERR_BACKEND;
              return nil;
          }
@@ -25,7 +32,17 @@
              return activeHit;
          }
          if (needPurgeQueryForIdle) {
-@@ -6717,7 +6731,7 @@
+             waitedSincePurgeCheck = NO;
+             [_ioSurfaceRootCond unlock];
+             surfaceNonVolatile = nm_v2_iosurface_is_non_volatile(iosurface);
+             surfaceNonVolatileKnown = YES;
+             [_ioSurfaceRootCond lock];
+@@ -6712,17 +6726,17 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+                 } else {
+                     _idleAndEvictingIoSurfaceBytes = 0ULL;
+                 }
+                 idleHit->_chargedToIdleBudget = NO;
+             }
              const BOOL isNonCoherent = (idleHit->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT);
              const uint32_t curSeed = isNonCoherent ? IOSurfaceGetSeed(iosurface) : 0u;
              const BOOL needCpuSync = isNonCoherent && idleHit->_res.token_id != 0 &&
@@ -34,3 +51,8 @@
                   idleHit->_cpuMappedDirectly.load(std::memory_order_acquire));
              idleHit->_idleSinceNs = 0ULL;
              _diagIoSurfaceIdleHits += 1ULL;
+             if (!needCpuSync) {
+                 idleHit->_state = NMV2IoSurfaceRootStateActive;
+                 idleHit->_refCount = 1u;
+                 [_ioSurfaceRootCond unlock];
+                 return idleHit;

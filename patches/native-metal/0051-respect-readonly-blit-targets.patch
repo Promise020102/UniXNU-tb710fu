@@ -1,15 +1,13 @@
-Subject: [TB710FU] Respect GPU read-only imports during unaligned uploads
-
-Origin-Commit: ade6b0b5820aabe697ad81b0746578d591b462ae (linear blit path)
-Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
-
-Use the same access check as the aligned upload path. Never issue
-a staging write to a GPU read-only resource. Immutable imports are
-still rejected before any fallback. Exercise a direct IOSurface import.
-
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 3084c61..801f7a2 100644
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -31716,7 +31716,7 @@
+@@ -31747,17 +31747,17 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+             }
+         }
+         _cmdBuf->_hasGpuCommands = YES;
+         return;
+     }
  
      // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
      // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
@@ -18,25 +16,47 @@ still rejected before any fallback. Exercise a direct IOSurface import.
          (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
          const uint64_t lastDstOff =
              mipOff +
-@@ -31906,6 +31906,15 @@
+             (uint64_t)(destinationOrigin.z + sourceSize.depth - 1u) * texSliceStride +
+             (dstBy + copyBy - 1u) * (uint64_t)texPitch +
+             dstBx * (uint64_t)bpp;
+         if (lastDstOff <= d->_res.size_bytes && rowBytes <= d->_res.size_bytes - lastDstOff) {
+             std::vector<NMV2CmdPhysAccess> acc;
+@@ -31940,16 +31940,25 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
+                 [st _invalidateShadowRootsOverlappingRange:dPr];
+             }
              [st _endDirectCpuCacheScope:cpuScope writeRanges:dstRanges writeExtraTokens:dstTokens];
              return YES;
          }];
-+        return;
-+    }
-+
+         return;
+     }
+ 
 +    // A GPU read-only import can only be updated by the CPU path above.
 +    if (d->_gpuReadOnly) {
 +        NMV2_LOCK(_cmdBuf) {
 +            _cmdBuf->_error = nm_make_error(NM_V2_ERR_UNSUPPORTED,
 +                                            @"copyFromBuffer:toTexture: GPU read-only destination lacks CPU mapping");
 +        }
-         return;
-     }
- 
++        return;
++    }
++
+     // Unaligned upload into UBWC_4 / TILED_6_3 texture: pack s -> 64B-aligned staging slice
+     // at submit time, then issue hardware A2D CP_BLIT stage -> tiled/UBWC texture.
+     // Fast path: when `s` was NOT written earlier in the CURRENT unsealed batch, queue a 2D
+     // deferred row copy on `_curBatchDeferredUboCopies` (suballocating <= 64 KiB slices from
+     // the 64B-aligned data arena, zero kernel BO churn) and emit the A2D blit directly into
+     // `_cmdBuf->_batch` WITHOUT sealing the batch or triggering synchronous GPU drains!
+     const uint64_t stagePitch = (rowBytes + 63ULL) & ~63ULL;
+     const uint64_t stageDepth = (uint64_t)sourceSize.depth;
+diff --git a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
+index 1389167..9946d08 100644
 --- a/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
 +++ b/objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm
-@@ -5218,6 +5218,27 @@
+@@ -5213,16 +5213,37 @@ static void test_iosurface_active_ro_then_rw_shadow_fallback(id<MTLDevice> dev)
+         // 1. Active RO import first (direct WB-IS).
+         id<MTLTexture> roTex = [dev newTextureWithDescriptor:roDesc iosurface:surf plane:0];
+         assert(roTex != nil);
+         BOOL isShadow = YES, isRo = NO;
+         uint64_t roTok = 0;
          assert(nm_v2_host_test_texture_backing_info(roTex, &isShadow, &isRo, &roTok));
          assert(!isShadow && isRo && roTok != 0);
  
@@ -64,3 +84,8 @@ still rejected before any fallback. Exercise a direct IOSurface import.
          // 2. Concurrent RW import on the exact same IOSurface while roTex is still live!
          //    Must succeed via owned RW shadow fallback instead of returning nil (WindowServer SIGABRT).
          id<MTLTexture> rwTex = [dev newTextureWithDescriptor:rwDesc iosurface:surf plane:0];
+         assert(rwTex != nil);
+         assert(rwTex.iosurface == surf);
+         assert(rwTex.width == w && rwTex.height == h);
+         uint64_t rwTok = 0;
+         assert(nm_v2_host_test_texture_backing_info(rwTex, &isShadow, &isRo, &rwTok));
