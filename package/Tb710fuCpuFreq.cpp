@@ -412,6 +412,119 @@ void activateLlccCpuss(LlccCpussState &s) {
     s.stage = 3u;
 }
 
+// SM8650 Hardware Bandwidth Monitors (R3 memlat-style DDR/L3 voting).
+// Provenance: TB710FU adt-input.dts & Linux drivers/soc/qcom/icc-bwmon.c.
+//   bwmon-llcc (v4, CPU->LLCC): base 0x240b7400 (page 0x240b7000 + 0x400), count_unit=64 KiB
+//   bwmon-ddr  (v5, LLCC->DDR): base 0x24091000 (page 0x24091000 + 0x000), count_unit=64 KiB
+//   hw_timer_hz = 19.2 MHz; sample_ms = 4 ms -> 1 count = 16 MB/s.
+struct BwmonRegs {
+    uint64_t pagePhys;
+    uint32_t baseOff;
+    uint32_t irqClear;
+    uint32_t irqEnable;
+    uint32_t irqMask;
+    uint32_t enable;
+    uint32_t clear;
+    uint32_t sampleWin;
+    uint32_t thresHigh;
+    uint32_t thresMed;
+    uint32_t thresLow;
+    uint32_t zoneActions;
+    uint32_t thresCount;
+    uint32_t zoneMax0;
+};
+
+constexpr BwmonRegs kBwmonLlccRegs = {
+    0x240b7000ULL, 0x400u,
+    0x108u, 0x10cu, 0xf0u,
+    0x2a0u, 0x2a4u, 0x2a8u,
+    0x2acu, 0x2b0u, 0x2b4u,
+    0x2b8u, 0x2bcu, 0x2e0u
+};
+
+constexpr BwmonRegs kBwmonDdrRegs = {
+    0x24091000ULL, 0x000u,
+    0x008u, 0x00cu, 0x0fu,
+    0x010u, 0x014u, 0x020u,
+    0x024u, 0x028u, 0x02cu,
+    0x030u, 0x034u, 0x044u
+};
+
+constexpr uint32_t kBwmonSampleMs = 4u;
+constexpr uint32_t kBwmonWindowTicks = kBwmonSampleMs * 19200u; // 76800 (19.2 MHz * 4 ms)
+constexpr uint32_t kBwmonUnitMbps = 16u;                        // 64 KiB / 4 ms = 16 MB/s
+
+struct BwmonState {
+    IOMemoryMap *map = nullptr;
+    uintptr_t base = 0;
+    bool ready = false;
+    uint32_t stage = 0; // 0=off, 1=mapped, 2=probe_fail, 3=ready
+    uint32_t lastMbps = 0;
+    uint32_t peakMbps = 0;
+    uint32_t samples = 0;
+    uint32_t boosts = 0;
+};
+
+BwmonState gBwmonLlcc = {};
+BwmonState gBwmonDdr = {};
+unsigned gBwmonEnable = 1;
+
+void initBwmon(BwmonState &b, const BwmonRegs &r) {
+    b.map = mapLlccMmio(r.pagePhys, 0x1000u, true);
+    if (!b.map) return;
+    b.stage = 1u;
+    const uintptr_t va = b.map->getVirtualAddress() + r.baseOff;
+    const uint32_t enPre = rd32(va, r.enable);
+    const uint32_t winPre = rd32(va, r.sampleWin);
+    if (enPre == UINT32_MAX || winPre == UINT32_MAX) {
+        b.stage = 2u;
+        b.map->release();
+        b.map = nullptr;
+        return;
+    }
+    wr32(va, r.enable, 0u);
+    wr32(va, r.irqEnable, 0u);
+    wr32(va, r.irqClear, r.irqMask);
+    wr32(va, r.clear, 0x3u); // BWMON_CLEAR_CLEAR | BWMON_CLEAR_CLEAR_ALL
+    wr32(va, r.sampleWin, kBwmonWindowTicks);
+    wr32(va, r.thresLow, 0u);
+    wr32(va, r.thresMed, 0u);
+    wr32(va, r.thresHigh, 0u);
+    wr32(va, r.zoneActions, 0x95250901u);
+    wr32(va, r.thresCount, 0xffffffffu);
+    wr32(va, r.enable, 1u);
+    const uint32_t winPost = rd32(va, r.sampleWin) & 0xfffffu;
+    if (winPost != kBwmonWindowTicks) {
+        wr32(va, r.enable, 0u);
+        b.stage = 2u;
+        b.map->release();
+        b.map = nullptr;
+        return;
+    }
+    b.base = va;
+    b.ready = true;
+    b.stage = 3u;
+}
+
+uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
+    if (!b.ready || !b.base) return 0u;
+    uint32_t maxCnt = 0u;
+    for (unsigned z = 0; z < 4u; ++z) {
+        const uint32_t v = rd32(b.base, r.zoneMax0 + 4u * z) & 0xfffu;
+        if (v > maxCnt) maxCnt = v;
+    }
+    wr32(b.base, r.enable, 0u);
+    wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
+    wr32(b.base, r.enable, 1u);
+    const uint32_t mbps = maxCnt * kBwmonUnitMbps;
+    __atomic_store_n(&b.lastMbps, mbps, __ATOMIC_RELAXED);
+    if (mbps > __atomic_load_n(&b.peakMbps, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&b.peakMbps, mbps, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&b.samples, 1u, __ATOMIC_RELAXED);
+    return mbps;
+}
+
 inline uint16_t le16p(const uint8_t *p) {
     return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
 }
@@ -811,6 +924,9 @@ void governorThread(void *, wait_result_t) {
     unsigned deepIdleTicks = 0; // consecutive windows below kDeepIdleBusyPm
     bool deepIdle = false;
     bool sustained = false;
+    uint64_t bwmonElapsedNs = 0;
+    uint32_t llccBwMbps = 0;
+    uint32_t ddrBwMbps = 0;
 
     for (;;) {
         if (!advertised) {
@@ -847,6 +963,12 @@ void governorThread(void *, wait_result_t) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        bwmonElapsedNs += ns;
+        if (bwmonElapsedNs >= 5000000ull) {
+            bwmonElapsedNs = 0;
+            if (gBwmonLlcc.ready) llccBwMbps = sampleBwmon(gBwmonLlcc, kBwmonLlccRegs);
+            if (gBwmonDdr.ready) ddrBwMbps = sampleBwmon(gBwmonDdr, kBwmonDdrRegs);
+        }
 
         // Background GPU jobs still count toward load. They should not
         // request a display FPS floor while the physical LEDs are off.
@@ -1066,6 +1188,20 @@ void governorThread(void *, wait_result_t) {
                 } else if (!framing && !sustained) {
                     wantL3 = ceilL3;
                 }
+                // R3: Hardware BWMON CPU->LLCC / LLCC->DDR traffic overrides single-core busy% ceiling.
+                const uint32_t l3BwMbps = (llccBwMbps > ddrBwMbps) ? llccBwMbps : ddrBwMbps;
+                if (l3BwMbps >= 400u) {
+                    unsigned bwL3Pct = 30u;
+                    if (l3BwMbps >= 10000u) bwL3Pct = 100u;
+                    else if (l3BwMbps >= 6000u) bwL3Pct = 85u;
+                    else if (l3BwMbps >= 3000u) bwL3Pct = 70u;
+                    else if (l3BwMbps >= 1200u) bwL3Pct = 50u;
+                    const unsigned bwL3 = (gL3Levels.count - 1u) * bwL3Pct / 100u;
+                    if (bwL3 > wantL3) {
+                        wantL3 = bwL3;
+                        __atomic_fetch_add(&gBwmonLlcc.boosts, 1u, __ATOMIC_RELAXED);
+                    }
+                }
                 if (screenOff) {
                     const unsigned offL3 = (gL3Levels.count - 1) / 4u;
                     if (wantL3 > offL3) wantL3 = offL3;
@@ -1143,6 +1279,17 @@ void governorThread(void *, wait_result_t) {
                                               ((warming || mode == TbPower::Performance) ? 6u :
                                                (maxPBusy >= 120u ? kTopCeilDdr : 4u));
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
+                }
+                // R3: Hardware BWMON DDR/LLCC traffic drives direct memlat-style DDR floor.
+                const uint32_t ddrSrcMbps = (ddrBwMbps > llccBwMbps) ? ddrBwMbps : llccBwMbps;
+                if (ddrSrcMbps >= 400u) {
+                    const uint64_t needKbps = static_cast<uint64_t>(ddrSrcMbps) * 1350ull; // 1.35x headroom
+                    unsigned bwDdr = 0u;
+                    while (bwDdr + 1u < kDdrLevels && kCpuDdrKbps[bwDdr] < needKbps) ++bwDdr;
+                    if (bwDdr > wantDdr) {
+                        wantDdr = bwDdr;
+                        __atomic_fetch_add(&gBwmonDdr.boosts, 1u, __ATOMIC_RELAXED);
+                    }
                 }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
                 if (screenOff && wantDdr > 2u) wantDdr = 2u;
@@ -1252,6 +1399,11 @@ extern "C" void tb710fu_cpufreq_start(void) {
     mapWindow(gCpuTsens0, kCpuTsens0Base);
     mapWindow(gCpuTsens1, kCpuTsens1Base);
     activateLlccCpuss(gLlccCpuss);
+    PE_parse_boot_argn("tb710fu-bwmon", &gBwmonEnable, sizeof(gBwmonEnable));
+    if (gBwmonEnable) {
+        initBwmon(gBwmonLlcc, kBwmonLlccRegs);
+        initBwmon(gBwmonDdr, kBwmonDdrRegs);
+    }
 
     IOLockLock(gLock);
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
@@ -1326,6 +1478,18 @@ extern "C" void tb710fu_cpufreq_report(void) {
            __atomic_load_n(&gPerfFastUps[1], __ATOMIC_RELAXED),
            __atomic_load_n(&gPerfFastUps[2], __ATOMIC_RELAXED),
            __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED));
+    printf("TB710FU cpufreq: bwmon en=%u llcc=(st=%u last=%u peak=%u n=%u boost=%u) ddr=(st=%u last=%u peak=%u n=%u boost=%u)\n",
+           gBwmonEnable,
+           gBwmonLlcc.stage,
+           __atomic_load_n(&gBwmonLlcc.lastMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.peakMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.samples, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.boosts, __ATOMIC_RELAXED),
+           gBwmonDdr.stage,
+           __atomic_load_n(&gBwmonDdr.lastMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.peakMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.samples, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.boosts, __ATOMIC_RELAXED));
     if (windowNs) {
         printf("TB710FU cpufreq: window_ms=%llu mean_vote_mhz=%u/%u/%u/%u "
                "mean_peak_core_busy_pct=%u/%u/%u/%u vote_changes=%u/%u/%u/%u\n",
