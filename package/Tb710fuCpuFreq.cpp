@@ -180,9 +180,20 @@ struct Levels {
     uint32_t khz[kLutEntries];
 };
 
+struct LlccCpussState {
+    unsigned stage = 0;
+    uint32_t version = 0;
+    unsigned banks = 0;
+    uint32_t config = 0;
+    uint32_t ways = 0;
+    uint32_t before = 0;
+    uint32_t after = 0;
+};
+
 Window gDomain[kDomains], gL3;
 Window gCpuTsens0, gCpuTsens1;
 Levels gLevels[kDomains], gL3Levels;
+LlccCpussState gLlccCpuss;
 unsigned gMode = 4;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
@@ -245,6 +256,143 @@ int readCpuTsensDeciC() {
     const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
     const int cpuMax = (t0 > t1) ? t0 : t1;
     return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
+}
+
+// SM8650 LLCC CPUSS (SCID 1, 5120 KiB, priority 1, bonus_ways 0xffffff, activate_on_init).
+// Provenance: Linux drivers/soc/qcom/llcc-qcom.c sm8650_data[] (LLCC_CPUSS) &
+// TB710FU adt-input.dts /soc/cache-controller@25000000 (llcc-v50, 4 banks).
+IOMemoryMap *mapLlccMmio(uint64_t phys, size_t bytes, bool writeable) {
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, bytes);
+    if (!mem) return nullptr;
+    const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (writeable ? 0 : kIOMapReadOnly);
+    IOMemoryMap *m = mem->map(opts);
+    mem->release();
+    return m;
+}
+
+void activateLlccCpuss(LlccCpussState &s) {
+    uint32_t enabled = 1u;
+    PE_parse_boot_argn("tb710fu-llcc-cpuss", &enabled, sizeof(enabled));
+    if (enabled != 1u) return;
+
+    constexpr uint64_t kLlccBase = 0x25000000ULL;
+    constexpr uint64_t kLlccBroadcast = 0x25800000ULL;
+    constexpr unsigned kSlice = 1u; // LLCC_CPUSS
+    constexpr unsigned kCapacityKiB = 5120u;
+    constexpr uint32_t kAttr = ((kCapacityKiB * 1024u / 4u / 64u) << 16) | (1u << 4);
+    s.stage = 1u;
+
+    IOMemoryMap *common = mapLlccMmio(kLlccBase + 0x34000ULL, 0x1000u, false);
+    if (!common) return;
+    s.version = rd32(common->getVirtualAddress(), 0u);
+    s.banks = rd32(common->getVirtualAddress(), 0xcu) >> 28;
+    common->release();
+    if ((s.version >> 24) != 5u || s.banks != 4u) return;
+
+    IOMemoryMap *states[4] = {};
+    IOMemoryMap *configs[4] = {};
+    auto releaseBanks = [&]() {
+        for (unsigned i = 0; i < 4u; ++i) {
+            if (states[i]) { states[i]->release(); states[i] = nullptr; }
+            if (configs[i]) { configs[i]->release(); configs[i] = nullptr; }
+        }
+    };
+
+    const uint32_t bit = 1u << kSlice;
+    constexpr unsigned kRegs[] = {0xf00u, 0xf0cu, 0xf10u, 0xf14u, 0xf18u, 0xf1cu,
+                                  0xf20u, 0xf24u, 0xf28u, 0xf30u, 0xf2cu};
+    constexpr unsigned kRegCount = sizeof(kRegs) / sizeof(kRegs[0]);
+    uint32_t original[kRegCount] = {};
+    uint32_t wanted[kRegCount] = {};
+    bool active = true;
+    unsigned emptyBanks = 0u;
+
+    for (unsigned i = 0; i < 4u; ++i) {
+        configs[i] = mapLlccMmio(kLlccBase + uint64_t(i) * 0x200000ULL + 0x21000ULL, 0x1000u, false);
+        states[i] = mapLlccMmio(kLlccBase + uint64_t(i) * 0x200000ULL + uint64_t(kSlice) * 4096ULL, 0x1000u, false);
+        if (!configs[i] || !states[i]) { releaseBanks(); return; }
+        const uintptr_t cfg = configs[i]->getVirtualAddress();
+        s.config = rd32(cfg, 4u + kSlice * 8u);
+        s.ways = rd32(cfg, 0x100u + kSlice * 4u);
+        s.before = rd32(states[i]->getVirtualAddress(), 4u);
+        const uint32_t slot0 = rd32(cfg, kSlice * 8u);
+        if (slot0 != 0u || ((s.before & 3u) != 1u && (s.before & 3u) != 2u)) { releaseBanks(); return; }
+        const bool empty = (s.config == 0u && s.ways == 0u && (s.before & 3u) == 2u);
+        if (empty) ++emptyBanks;
+        else if (s.config != kAttr || s.ways != 0xffffffu) { releaseBanks(); return; }
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            const uint32_t obs = rd32(cfg, kRegs[j]);
+            if ((obs == UINT32_MAX && kRegs[j] != 0xf30u) || (i > 0u && original[j] != obs)) {
+                releaseBanks();
+                return;
+            }
+            original[j] = obs;
+            wanted[j] = obs & ~bit;
+            if (!empty && obs != wanted[j]) { releaseBanks(); return; }
+        }
+        active &= ((s.before & 3u) == 1u);
+    }
+
+    if (emptyBanks != 0u) {
+        if (emptyBanks != 4u) { releaseBanks(); return; }
+        IOMemoryMap *bcast = mapLlccMmio(kLlccBroadcast + 0x21000ULL, 0x1000u, true);
+        if (!bcast) { releaseBanks(); return; }
+        const uintptr_t cfg = bcast->getVirtualAddress();
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (rd32(cfg, kRegs[j]) != original[j]) { bcast->release(); releaseBanks(); return; }
+        }
+        wr32Relaxed(cfg, 4u + kSlice * 8u, kAttr);
+        wr32Relaxed(cfg, 0x100u + kSlice * 4u, 0xffffffu);
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (original[j] != wanted[j]) wr32Relaxed(cfg, kRegs[j], wanted[j]);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool verified = true;
+        for (unsigned i = 0; i < 4u && verified; ++i) {
+            const uintptr_t at = configs[i]->getVirtualAddress();
+            s.config = rd32(at, 4u + kSlice * 8u);
+            s.ways = rd32(at, 0x100u + kSlice * 4u);
+            if (s.config != kAttr || s.ways != 0xffffffu) verified = false;
+            for (unsigned j = 0; j < kRegCount && verified; ++j) {
+                if (rd32(at, kRegs[j]) != wanted[j]) verified = false;
+            }
+        }
+        if (!verified) {
+            for (unsigned j = 0; j < kRegCount; ++j) {
+                if (original[j] != wanted[j]) wr32Relaxed(cfg, kRegs[j], original[j]);
+            }
+            wr32Relaxed(cfg, 0x100u + kSlice * 4u, 0u);
+            wr32Relaxed(cfg, 4u + kSlice * 8u, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bcast->release();
+            releaseBanks();
+            return;
+        }
+        bcast->release();
+    }
+
+    s.stage = 2u;
+    if (!active) {
+        IOMemoryMap *ctrl = mapLlccMmio(kLlccBroadcast + uint64_t(kSlice) * 4096ULL, 0x1000u, true);
+        if (!ctrl) { releaseBanks(); return; }
+        const uintptr_t addr = ctrl->getVirtualAddress();
+        wr32(addr, 0u, 3u);
+        wr32(addr, 0u, 2u);
+        for (unsigned us = 0; us < 100u; ++us) {
+            active = true;
+            for (unsigned i = 0; i < 4u; ++i) {
+                s.after = rd32(states[i]->getVirtualAddress(), 4u);
+                active &= ((s.after & 0x13u) == 0x11u);
+            }
+            if (active) break;
+            IODelay(1);
+        }
+        if (!active) { ctrl->release(); releaseBanks(); return; }
+        wr32(addr, 8u, 1u);
+        ctrl->release();
+    }
+    releaseBanks();
+    s.stage = 3u;
 }
 
 inline uint16_t le16p(const uint8_t *p) {
@@ -977,6 +1125,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     mapWindow(gL3, kL3Base);
     mapWindow(gCpuTsens0, kCpuTsens0Base);
     mapWindow(gCpuTsens1, kCpuTsens1Base);
+    activateLlccCpuss(gLlccCpuss);
 
     IOLockLock(gLock);
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
@@ -1039,6 +1188,9 @@ extern "C" void tb710fu_cpufreq_report(void) {
     }
     printf("TB710FU cpufreq: opp_target_mv d0=%u d1=%u d2=%u d3=%u (0=unavailable)\n",
            targetMv[0], targetMv[1], targetMv[2], targetMv[3]);
+    printf("TB710FU cpufreq: llcc_cpuss stage=%u v=%08x b=%u cfg=%08x ways=%08x before=%08x after=%08x\n",
+           gLlccCpuss.stage, gLlccCpuss.version, gLlccCpuss.banks,
+           gLlccCpuss.config, gLlccCpuss.ways, gLlccCpuss.before, gLlccCpuss.after);
     if (windowNs) {
         printf("TB710FU cpufreq: window_ms=%llu mean_vote_mhz=%u/%u/%u/%u "
                "mean_peak_core_busy_pct=%u/%u/%u/%u vote_changes=%u/%u/%u/%u\n",
