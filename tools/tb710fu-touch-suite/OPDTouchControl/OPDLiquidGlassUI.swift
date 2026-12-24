@@ -585,6 +585,8 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var screenSleepObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     private var loginWindowKbdStarted = false
 
     private static var isLoginWindowSession: Bool {
@@ -782,12 +784,27 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
-        sessionActiveObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let wsnc = NSWorkspace.shared.notificationCenter
+        sessionActiveObserver = wsnc.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
         ) { _ in
             OPDUnlockDaemonClient.resetLockSwitchLatch(source: "session_active")
+        }
+        screenSleepObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.noteDisplayDidSleep()
+        }
+        screenWakeObserver = wsnc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            OPDUnlockDaemonClient.noteDisplayDidWake()
         }
         // Best-effort instant intercept of Ctrl+Cmd+Q before macOS renders native LockScreen
         lockKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] ev in
@@ -858,9 +875,18 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         DistributedNotificationCenter.default().removeObserver(self)
+        let wsnc = NSWorkspace.shared.notificationCenter
         if let obs = sessionActiveObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wsnc.removeObserver(obs)
             sessionActiveObserver = nil
+        }
+        if let obs = screenSleepObserver {
+            wsnc.removeObserver(obs)
+            screenSleepObserver = nil
+        }
+        if let obs = screenWakeObserver {
+            wsnc.removeObserver(obs)
+            screenWakeObserver = nil
         }
         if let m = lockKeyMonitor {
             NSEvent.removeMonitor(m)
