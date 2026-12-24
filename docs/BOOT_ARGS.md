@@ -133,6 +133,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | `tb710fu-cpufreq-frame-pct` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Frame-pacing CPUFreq boost percentage (tuning override). |
 | `tb710fu-cpufreq-min` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq minimum floor override in MHz for experiments. |
 | `tb710fu-cpufreq-peer` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Peer-cluster CPUFreq coupling override for experiments. |
+| `tb710fu-cpufreq-turbo` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Experimental opt-in for A720 turbo OPP rows on EPSS domains d1 and d3. |
 | `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
 | `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |
 | `tb710fu-gop-frame` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame-level trace/override flag (disabled in release). |

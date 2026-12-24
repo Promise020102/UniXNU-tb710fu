@@ -195,6 +195,7 @@ Window gCpuTsens0, gCpuTsens1;
 Levels gLevels[kDomains], gL3Levels;
 LlccCpussState gLlccCpuss;
 unsigned gMode = 4;
+unsigned gTurboOppEnabled = 0;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
 unsigned gFrameMs = 250;
@@ -740,6 +741,12 @@ void buildLevels(Window &w, Levels &l, bool filterTurbo) {
     w.maxKHz = l.count ? l.khz[l.count - 1] : 0;
 }
 
+inline bool filterTurboForDomain(unsigned d) {
+    /* d1/d3 are the two multi-slot A720 EPSS domains. Keep their turbo rows
+     * opt-in because the silicon voltage margin still needs board validation. */
+    return kDomainHwSlots[d] > 1u && !(gTurboOppEnabled && (d == 1u || d == 3u));
+}
+
 void setDomainLevel(unsigned d, unsigned at) {
     Window &w = gDomain[d];
     const uint32_t level = gLevels[d].index[at];
@@ -862,7 +869,7 @@ void initEnabledWindows(bool applyStaticVote) {
         if (!w.usableRows) {
             w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             w.dcvsCtrl = rd32(w.va, kRegDcvsCtrl);
-            buildLevels(w, gLevels[d], kDomainHwSlots[d] > 1);
+            buildLevels(w, gLevels[d], filterTurboForDomain(d));
         }
         if (applyStaticVote && w.voted < 0 && gLevels[d].count) {
             setDomainLevel(d, gLevels[d].count - 1);
@@ -1052,7 +1059,7 @@ void governorThread(void *, wait_result_t) {
                 if (!w.usableRows) {
                     w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                     w.dcvsCtrl = rd32(w.va, kRegDcvsCtrl);
-                    buildLevels(w, l, kDomainHwSlots[d] > 1);
+                    buildLevels(w, l, filterTurboForDomain(d));
                 }
                 if (!l.count) continue;
                 cur[d] = l.count - 1;
@@ -1396,6 +1403,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     PE_parse_boot_argn("tb710fu-cpufreq-min", &minMHz, sizeof(minMHz));
     PE_parse_boot_argn("tb710fu-cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     PE_parse_boot_argn("tb710fu-cpufreq-frame-pct", &framePct, sizeof(framePct));
+    PE_parse_boot_argn("tb710fu-cpufreq-turbo", &gTurboOppEnabled, sizeof(gTurboOppEnabled));
 
     gMode = mode;
     gCapKHz = capMHz * 1000u;
