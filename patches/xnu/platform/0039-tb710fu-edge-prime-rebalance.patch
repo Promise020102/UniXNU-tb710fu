@@ -1,0 +1,15 @@
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 5c8b3d1..3e74d9a 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -6354,7 +6354,9 @@ sched_edge_cpu_init_completed(void)
+ 	sched_clutch_edge no_spill = (sched_clutch_edge){.sce_migration_weight = 0, .sce_migration_allowed = 0, .sce_steal_allowed = 0};
+ 	sched_clutch_edge weighted_spill = (sched_clutch_edge){.sce_migration_weight = 64, .sce_migration_allowed = 1, .sce_steal_allowed = 1};
+ 	/* P -> P */
+-	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = free_spill;
++	edge_config_defaults[PSET_AMP_P][PSET_AMP_P] = weighted_spill;
++	/* Keep P2/Prime work on its own pset longer so idle-pull can select it
++	 * before a runnable foreground thread is spilled to A720. */
+ 	/* E -> E */
+ 	edge_config_defaults[PSET_AMP_E][PSET_AMP_E] = free_spill;
+ 	/* P -> E */

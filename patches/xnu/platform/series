@@ -26,3 +26,4 @@
 0036-tb710fu-arm64-ui-critical-tg-ageout.patch
 0037-tb710fu-arm64-memorystatus-idle-warn.patch
 0038-tb710fu-sysctl-cache-crypto.patch
+0039-tb710fu-edge-prime-rebalance.patch
