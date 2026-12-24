@@ -313,7 +313,7 @@ def main() -> None:
 
     # The upstream weak arm64e reference still requires a symbol at static link.
     # TB710FU does not include Sheng's GPU-client scheduler.
-    gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
+    publish_replacements = {
         'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
         '        if(is_submit &&\n'
         '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
@@ -321,7 +321,16 @@ def main() -> None:
         '            sheng_sched_note_gpu_client_thread();\n': '',
         '        g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;\n':
             '        g.fence_call=g.wake_lock?thread_call_allocate_with_options(fenceCall,nullptr,THREAD_CALL_PRIORITY_HIGH,THREAD_CALL_OPTIONS_ONCE):nullptr;\n',
-    })
+    }
+    # Newer Adreno740 revisions removed the optional Sheng scheduler hook
+    # upstream. Keep strict checks for every remaining transformation while
+    # accepting that already-clean source shape.
+    publish_source = adreno / 'NativeAdrenoPublish.cpp'
+    publish_text = publish_source.read_text()
+    for anchor in tuple(publish_replacements)[:2]:
+        if anchor not in publish_text:
+            del publish_replacements[anchor]
+    gen_publish = make_compile_view(out, publish_source, publish_replacements)
 
     # Caihong's retirement path synchronizes imported writes while the job
     # still holds its mapping references. Apply that ordering to the R16
