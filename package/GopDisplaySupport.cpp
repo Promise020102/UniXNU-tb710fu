@@ -681,6 +681,22 @@ extern "C" bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa)
     return tb710fu_dpu_has_direct_surface(first_pa);
 }
 
+extern "C" bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes,
+                                                uint32_t m0, uint32_t m1, uint32_t m2)
+{
+    (void)first_pa;
+    (void)bytes;
+    (void)m0;
+    (void)m1;
+    (void)m2;
+    return __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) > 0;
+}
+
+extern "C" void native_adreno_clear_ubwc_surface(uint64_t first_pa)
+{
+    (void)first_pa;
+}
+
 extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
                                                   uint32_t bytes, uint32_t m0,
                                                   uint32_t m1, uint32_t m2)
