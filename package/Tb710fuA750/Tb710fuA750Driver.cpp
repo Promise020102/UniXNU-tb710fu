@@ -88,6 +88,14 @@ extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_cp_check[6];
 extern volatile uint32_t native_adreno_bo_memory[8];
 extern volatile uint32_t native_adreno_import_memory[4];
+extern volatile uint32_t native_adreno_job_time[8];
+extern volatile uint64_t native_adreno_long_jobs[8][8];
+extern volatile uint32_t native_adreno_fence_wait[8];
+extern volatile uint32_t native_adreno_fence_pending[8];
+extern volatile uint32_t native_adreno_unstick[15];
+extern volatile uint32_t native_adreno_stall_kick[26];
+extern volatile uint32_t native_adreno_stall_hang;
+extern volatile uint64_t native_adreno_submit_us[8];
 
 struct NativeAdrenoMetalDiagView {
     uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
@@ -2253,4 +2261,41 @@ extern "C" void tb710fu_a750_report(void)
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,
            gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
+    printf("TB710FU A750: job_time n=%u st=%u >8=%u >16=%u >33=%u >100=%u max_us=%u slow=%u\n",
+           native_adreno_job_time[0], native_adreno_job_time[1], native_adreno_job_time[2],
+           native_adreno_job_time[3], native_adreno_job_time[4], native_adreno_job_time[5],
+           native_adreno_job_time[6], native_adreno_job_time[7]);
+    printf("TB710FU A750: fwait calls=%u to=%u last=%u/%u pend=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+           native_adreno_fence_wait[0], native_adreno_fence_wait[1],
+           native_adreno_fence_wait[2], native_adreno_fence_wait[3],
+           native_adreno_fence_pending[0], native_adreno_fence_pending[1],
+           native_adreno_fence_pending[2], native_adreno_fence_pending[3],
+           native_adreno_fence_pending[4], native_adreno_fence_pending[5],
+           native_adreno_fence_pending[6], native_adreno_fence_pending[7]);
+    printf("TB710FU A750: unstick att=%u f=%u drain=%u ch=%u ah=%u rec=%u/%u/%u maxto=%u hang=%u\n",
+           native_adreno_unstick[0], native_adreno_unstick[1], native_adreno_unstick[4],
+           native_adreno_unstick[5], native_adreno_unstick[6],
+           native_adreno_unstick[9], native_adreno_unstick[10], native_adreno_unstick[11],
+           native_adreno_unstick[12], native_adreno_stall_hang);
+    printf("TB710FU A750: kick n=%u f=%u pend=%u moved=%x after=%u pid=%u ibs=%u bytes=%u cp=[%08x,%08x,%08x,%08x,%08x,%08x]\n",
+           native_adreno_stall_kick[25], native_adreno_stall_kick[0], native_adreno_stall_kick[1],
+           native_adreno_stall_kick[20], native_adreno_stall_kick[21], native_adreno_stall_kick[22],
+           native_adreno_stall_kick[23] & 0xffffu, native_adreno_stall_kick[24],
+           native_adreno_stall_kick[8], native_adreno_stall_kick[9], native_adreno_stall_kick[10],
+           native_adreno_stall_kick[11], native_adreno_stall_kick[12], native_adreno_stall_kick[13]);
+    printf("TB710FU A750: submit_us n=%llu val=%llu wc=%llu cache=%llu ring=%llu tot=%llu\n",
+           (unsigned long long)native_adreno_submit_us[0], (unsigned long long)native_adreno_submit_us[1],
+           (unsigned long long)native_adreno_submit_us[2], (unsigned long long)native_adreno_submit_us[3],
+           (unsigned long long)native_adreno_submit_us[5], (unsigned long long)native_adreno_submit_us[6]);
+    for (unsigned i = 0; i < 8u; ++i) {
+        const uint64_t m = native_adreno_long_jobs[i][0];
+        const uint64_t us = native_adreno_long_jobs[i][1];
+        if (!us) continue;
+        printf("TB710FU A750: long[%u] f=%u us=%llu bytes=%llu pid=%u ibs=%u src=%u tot=%llu\n",
+               i, (unsigned)(m & 0xffffffffu), (unsigned long long)us,
+               (unsigned long long)native_adreno_long_jobs[i][2],
+               (unsigned)(native_adreno_long_jobs[i][3] & 0xffffffffu),
+               (unsigned)((m >> 32) & 0xffu), (unsigned)((m >> 52) & 0xfu),
+               (unsigned long long)native_adreno_long_jobs[i][6]);
+    }
 }
