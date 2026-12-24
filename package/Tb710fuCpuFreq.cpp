@@ -223,7 +223,10 @@ uint32_t gPerfInLevel[kDomains] = {};
 uint32_t gScreenOffCached = 0;
 uint64_t gWiActiveEnd = 0;
 uint64_t gWiMaxHoldAbs = 0;
-uint64_t gPerfCswCount = 0;
+struct alignas(64) PerfCswCounter {
+    uint64_t value;
+};
+PerfCswCounter gPerfCswCount[kCpus] = {};
 uint64_t gPerfWiNotifyCount = 0;
 uint64_t gPerfWiCtlCount = 0;
 uint32_t gPerfFastUps[kDomains] = {};
@@ -795,8 +798,8 @@ void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t
                 struct perfcontrol_thread_data *oncore,
                 struct perfcontrol_cpu_counters *,
                 uint64_t *) {
-    __atomic_fetch_add(&gPerfCswCount, 1ull, __ATOMIC_RELAXED);
     if (cpu_id >= kCpus || !oncore) return;
+    __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
     if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
     const unsigned d = gCpuDomain[cpu_id];
     if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
@@ -1491,9 +1494,12 @@ extern "C" void tb710fu_cpufreq_report(void) {
     printf("TB710FU cpufreq: llcc_cpuss stage=%u v=%08x b=%u cfg=%08x ways=%08x before=%08x after=%08x\n",
            gLlccCpuss.stage, gLlccCpuss.version, gLlccCpuss.banks,
            gLlccCpuss.config, gLlccCpuss.ways, gLlccCpuss.before, gLlccCpuss.after);
+    uint64_t cswCount = 0;
+    for (unsigned cpu = 0; cpu < kCpus; ++cpu)
+        cswCount += __atomic_load_n(&gPerfCswCount[cpu].value, __ATOMIC_RELAXED);
     printf("TB710FU cpufreq: perfctl=%u csw=%llu wi_notify=%llu wi_ctl=%llu fast_up=%u/%u/%u/%u\n",
            __atomic_load_n(&gPerfCtlRegistered, __ATOMIC_RELAXED),
-           static_cast<unsigned long long>(__atomic_load_n(&gPerfCswCount, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(cswCount),
            static_cast<unsigned long long>(__atomic_load_n(&gPerfWiNotifyCount, __ATOMIC_RELAXED)),
            static_cast<unsigned long long>(__atomic_load_n(&gPerfWiCtlCount, __ATOMIC_RELAXED)),
            __atomic_load_n(&gPerfFastUps[0], __ATOMIC_RELAXED),
