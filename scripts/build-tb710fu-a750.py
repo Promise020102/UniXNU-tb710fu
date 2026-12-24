@@ -371,7 +371,41 @@ def main() -> None:
             '        tb710fu_dpu_unpair_ubwc_companion(entry->memory.spans()[0].physical);\n'
             '    }\n'
             '    const size_t bytes=entry->memory.bytes();\n',
-    }, 'extern "C" void tb710fu_dpu_unpair_ubwc_companion(unsigned long long compFirstPa);\n')
+        '        if(!comp || comp==entry || comp->unreleasable || !comp->imported || comp->memory.readOnly() ||\n'
+        '           !comp->memory.importedDescriptor() || comp->memory.bytes()<meta[3] ||\n'
+        '           !comp->memory.spanCount() ||\n'
+        '           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {\n'
+        '            return kIOReturnBadArgument;\n'
+        '        }\n'
+        '        if(!native_adreno_note_ubwc_companion(entry->memory.spans()[0].physical,\n'
+        '                                              comp->memory.importedDescriptor(),\n'
+        '                                              meta[3],meta[0],meta[1],meta[2]))\n'
+        '            return kIOReturnNoResources;\n':
+            '        if(!comp || comp==entry || comp->unreleasable || comp->memory.readOnly() ||\n'
+            '           comp->memory.bytes()<meta[3] || !comp->memory.spanCount() ||\n'
+            '           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {\n'
+            '            return kIOReturnBadArgument;\n'
+            '        }\n'
+            '        size_t totalPages=0;\n'
+            '        const auto *spans=comp->memory.spans();\n'
+            '        const size_t spanCount=comp->memory.spanCount();\n'
+            '        for(size_t i=0;i<spanCount;++i) totalPages += spans[i].bytes / 4096u;\n'
+            '        if(!totalPages || totalPages>8192u) return kIOReturnBadArgument;\n'
+            '        auto *pages=static_cast<unsigned long long *>(IOMalloc(totalPages*sizeof(unsigned long long)));\n'
+            '        if(!pages) return kIOReturnNoMemory;\n'
+            '        size_t idx=0;\n'
+            '        for(size_t i=0;i<spanCount;++i) {\n'
+            '            for(size_t off=0;off<spans[i].bytes && idx<totalPages;off+=4096u)\n'
+            '                pages[idx++]=spans[i].physical+off;\n'
+            '        }\n'
+            '        const int rc=tb710fu_dpu_pair_ubwc_companion(entry->memory.spans()[0].physical,\n'
+            '            pages,static_cast<unsigned>(idx),meta[0],meta[1],meta[2],meta[3]);\n'
+            '        IOFree(pages,totalPages*sizeof(unsigned long long));\n'
+            '        if(rc!=0) return kIOReturnNoResources;\n',
+    }, 'extern "C" int tb710fu_dpu_pair_ubwc_companion(unsigned long long linearFirstPa, const unsigned long long *compPages,\n'
+       '    unsigned compPageCount, unsigned int pixelOffset, unsigned int pixelPitch, unsigned int flagPitch,\n'
+       '    unsigned int totalBytes);\n'
+       'extern "C" void tb710fu_dpu_unpair_ubwc_companion(unsigned long long compFirstPa);\n')
 
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
