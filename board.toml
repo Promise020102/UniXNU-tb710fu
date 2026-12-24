@@ -20,6 +20,7 @@ patch_series = [
   "device:patches/pre-os/series",
   "os:patches/xnu/series",
   "device:patches/xnu/core/series",
+  "device:patches/xnu/platform/series",
   "device:patches/xnu/gpu-abi/series",
 ]
 archives = [
