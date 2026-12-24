@@ -79,6 +79,7 @@ DEVICE_NATIVE_METAL_PATCHES = (
     "patches/native-metal/0053-bound-bc-blits-to-selected-mip.patch",
     "patches/native-metal/0054-ws-iosurface-oom-reclaim-and-fallback.patch",
     "patches/native-metal/0055-tb710fu-ubwc4-scanout-copy-on-promote.patch",
+    "patches/native-metal/0056-a750-restore-cs-tex-coherency-and-ubwc-reuse-flag-init.patch",
 )
 
 DEVICE_MESA_COMPILER_PATCHES = (
