@@ -40,8 +40,13 @@ class DesktopArgsTests(unittest.TestCase):
             load_boot_args(extra=["x=" + "a" * (remaining - 2) + "é"])
 
     def test_no_silent_loss_of_nondefault_gamma(self):
+        base = load_boot_args(extra=["tb710fu-als=1", "fb-gamma=1"], experimental=["fb-gamma"])
+        pad_len = max(1, BOOT_ARGS_LIMIT - len(base.encode()) - len(" pad=") + 2)
         with self.assertRaisesRegex(ValueError, "budget"):
-            load_boot_args(extra=["tb710fu-als=1", "fb-gamma=1"], experimental=["fb-gamma"])
+            load_boot_args(
+                extra=["tb710fu-als=1", "fb-gamma=1", "pad=" + "x" * pad_len],
+                experimental=["fb-gamma"],
+            )
 
 
 if __name__ == "__main__":
