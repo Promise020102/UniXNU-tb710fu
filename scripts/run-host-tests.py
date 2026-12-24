@@ -214,6 +214,7 @@ def run_python_and_static_suite() -> list[CaseResult]:
         ("python-unittest", "tests", [py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"]),
         ("python-unittest", "tools", [py, "-m", "unittest", "discover", "-s", "tools", "-p", "test_*.py", "-v"]),
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
+        ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),
     ]
     for suite, name, cmd in checks:
