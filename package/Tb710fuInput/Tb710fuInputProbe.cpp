@@ -1479,8 +1479,10 @@ inline uint64_t dynamic_touch_pace_ticks(void)
 {
     unsigned hz = native_legacy_vblank_hz ? native_legacy_vblank_hz() : 0u;
     if (hz < 30u || hz > 480u) hz = 120u;
+    unsigned paceHz = hz * 2u;
+    if (paceHz > 240u) paceHz = 240u;
     uint64_t ticks = 0u;
-    nanoseconds_to_absolutetime(1000000000ull / hz, &ticks);
+    nanoseconds_to_absolutetime(1000000000ull / paceHz, &ticks);
     return ticks;
 }
 

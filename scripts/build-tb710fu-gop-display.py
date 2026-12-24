@@ -271,6 +271,8 @@ extern "C" void native_legacy_clean_direct_descriptor(class IOMemoryDescriptor *
 extern "C" void tb710fu_dpu_ubwc_init(void);
 extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned,uint64_t);
 extern "C" bool tb710fu_dpu_ubwc_get_slot(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
+extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
+extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uint32_t,uint32_t);
 extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
 extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
@@ -2004,13 +2006,15 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        NativeAdrenoSurfaceFenceInfo sfi={};\n'
          '        bool known=false;\n'
          '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);\n'
+         '        int qCompSlot=-1;uint64_t qCompFirst=0;\n'
          '        if(useE1Query) {\n'
          '            uint64_t qFirst=slot->physical,qMid=slot->midPhysical,qLast=slot->lastPhysical;\n'
          '            const ptrdiff_t sIdx=slot-directSlots;\n'
          '            if(sIdx>=0 && sIdx<ptrdiff_t(kDirectSlots)) {\n'
          '                uint64_t cFirst=0,cMid=0,cLast=0;\n'
-         '                if(tb710fu_dpu_ubwc_get_slot(unsigned(sIdx),nullptr,nullptr,nullptr,nullptr,&cFirst,&cMid,&cLast) && cFirst) {\n'
+         '                if(tb710fu_dpu_ubwc_get_slot_any(unsigned(sIdx),nullptr,nullptr,nullptr,nullptr,&cFirst,&cMid,&cLast) && cFirst) {\n'
          '                    qFirst=cFirst;qMid=cMid;qLast=cLast;\n'
+         '                    qCompSlot=int(sIdx);qCompFirst=cFirst;\n'
          '                }\n'
          '            }\n'
          '            known=native_adreno_surface_fence(qFirst,qMid,qLast,&sfi);\n'
@@ -2055,6 +2059,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        const bool done=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;\n'
          '        if(done) {\n'
+         '            if(known && qCompSlot>=0 && qCompFirst) {\n'
+         '                tb710fu_dpu_ubwc_try_mark_written(unsigned(qCompSlot),qCompFirst,sfi.ring_done[0],sfi.ring_done[1],retired);\n'
+         '            }\n'
          '            disarmFenceWatch();\n'
          '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
          '            traceGpuComplete=true;\n'

@@ -1,103 +1,25 @@
-Subject: [TB710FU] Preserve linear pixels on UBWC4 hot-promotion and add 3200x2000 nativeSize
+Subject: [TB710FU] Widen UBWC4 ren copy-on-promote to DontCare and add 3200x2000 nativeSize
 
 When WindowServer hot-promotes a cached swapchain IOSurface from linear to a
-newly created WC UBWC 4.0 companion inside renderCommandEncoderWithDescriptor:
-(or a partial blit in copyFromTexture:toTexture:), copy the existing linear
-backing into the newly created UBWC4 companion before partial-damage
-MTLLoadActionLoad passes so untouched tiles never turn solid black. Guard the
-copy on the companion being freshly created (no prior Opd2404UbwcSurfId) so
-pre-existing companions already holding newer UBWC4 content are never
-overwritten with stale linear pixels. Also recognize TB710FU's native
-3200x2000 (stride 12800) display geometry in nativeSize.
+freshly created WC UBWC 4.0 companion inside renderCommandEncoderWithDescriptor:,
+preserve the existing linear pixels for MTLLoadActionDontCare as well as
+MTLLoadActionLoad (anything other than MTLLoadActionClear) so partial-damage
+or scissor-clipped passes never leave untouched tiles solid black. Also
+recognize TB710FU's native 3200x2000 (stride 12800) display geometry in
+nativeSize.
 
 --- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
 +++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
-@@ -28869,7 +28869,37 @@
-         NMV2Texture *tex = (NMV2Texture *)texObj;
-         nm_v2_tex_ensure_pod(tex);
-         if (__builtin_expect(i == 0u && tex->_wsUbwcCandidate && att.level == 0u && att.slice == 0u, 0)) {
-+            NMV2Texture *promoBase = tex;
-+            while (promoBase->_parentTexture) promoBase = promoBase->_parentTexture;
-+            const bool wasLinear = (promoBase->_layout == NM_LAYOUT_LINEAR);
-+            const NmV2ResourceInfo prevLinear = promoBase->_res;
-+            bool hadCompanion = false;
-+            if (wasLinear && promoBase->_iosurface) {
-+                CFTypeRef existingComp = IOSurfaceCopyValue(promoBase->_iosurface, CFSTR("Opd2404UbwcSurfId"));
-+                if (existingComp) {
-+                    hadCompanion = true;
-+                    CFRelease(existingComp);
-+                }
-+            }
-             nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren");
-+            if (wasLinear && !hadCompanion && promoBase->_layout == NM_LAYOUT_UBWC_4 &&
-+                att.loadAction == MTLLoadActionLoad && prevLinear.token_id != 0ULL) {
-+                std::vector<NMV2CmdPhysAccess> copyAcc;
-+                nm_v2_append_texture_accesses(copyAcc, promoBase, YES);
-+                if (!copyAcc.empty()) {
-+                    [self _recordCommandAccesses:copyAcc allowSplit:NO outDidSplit:nullptr];
-+                }
-+                const auto &dstRes = promoBase->_res;
-+                int32_t copyRc = nm_v2_batch_barrier(_batch, 1u, 1u);
-+                if (copyRc == NM_V2_OK) {
-+                    copyRc = nm_v2_batch_blit_copy_texture(_batch,
-+                        prevLinear.token_id, prevLinear.token_generation,
-+                        prevLinear.token_kind, prevLinear.token_flags,
-+                        dstRes.token_id, dstRes.token_generation,
-+                        dstRes.token_kind, dstRes.token_flags,
-+                        (uint32_t)promoBase->_desc.width, (uint32_t)promoBase->_desc.height);
-+                }
-+                if (copyRc == NM_V2_OK) {
-+                    (void)nm_v2_batch_barrier(_batch, 1u, 1u);
-+                    _hasGpuCommands = YES;
-+                }
-+            }
+@@ -29887,7 +29887,7 @@
+             const NMV2PhysRange prevRange = baseTex->_physRange;
+             bool createdNewComp = false;
+             nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
+-            if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
++            if (createdNewComp && att.loadAction != MTLLoadActionClear && baseTex->_layout == NM_LAYOUT_UBWC_4) {
+                 nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+             }
          }
-         const BOOL is3dAtt = (tex->_descPodValid && tex->_cachedTexType == MTLTextureType3D);
-@@ -30577,7 +30607,39 @@
-     NMV2Texture *s = (NMV2Texture *)sourceTexture;
-     NMV2Texture *d = (NMV2Texture *)destinationTexture;
-     if (__builtin_expect(d->_wsUbwcCandidate && destinationLevel == 0u && destinationSlice == 0u, 0)) {
-+        NMV2Texture *promoBase = d;
-+        while (promoBase->_parentTexture) promoBase = promoBase->_parentTexture;
-+        const bool wasLinear = (promoBase->_layout == NM_LAYOUT_LINEAR);
-+        const NmV2ResourceInfo prevLinear = promoBase->_res;
-+        bool hadCompanion = false;
-+        if (wasLinear && promoBase->_iosurface) {
-+            CFTypeRef existingComp = IOSurfaceCopyValue(promoBase->_iosurface, CFSTR("Opd2404UbwcSurfId"));
-+            if (existingComp) {
-+                hadCompanion = true;
-+                CFRelease(existingComp);
-+            }
-+        }
-         nm_v2_try_promote_ws_ubwc_texture(d, (uint64_t)(uintptr_t)_cmdBuf, "blit");
-+        const bool partialBlit =
-+            (destinationOrigin.x != 0u || destinationOrigin.y != 0u ||
-+             sourceSize.width < promoBase->_desc.width || sourceSize.height < promoBase->_desc.height);
-+        if (wasLinear && !hadCompanion && promoBase->_layout == NM_LAYOUT_UBWC_4 &&
-+            partialBlit && prevLinear.token_id != 0ULL) {
-+            std::vector<NMV2CmdPhysAccess> copyAcc;
-+            nm_v2_append_texture_accesses(copyAcc, promoBase, YES);
-+            if (!copyAcc.empty()) {
-+                [_cmdBuf _recordCommandAccesses:copyAcc allowSplit:NO outDidSplit:nullptr];
-+            }
-+            const auto &dstRes = promoBase->_res;
-+            int32_t copyRc = nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
-+            if (copyRc == NM_V2_OK) {
-+                copyRc = nm_v2_batch_blit_copy_texture(_cmdBuf->_batch,
-+                    prevLinear.token_id, prevLinear.token_generation,
-+                    prevLinear.token_kind, prevLinear.token_flags,
-+                    dstRes.token_id, dstRes.token_generation,
-+                    dstRes.token_kind, dstRes.token_flags,
-+                    (uint32_t)promoBase->_desc.width, (uint32_t)promoBase->_desc.height);
-+            }
-+            if (copyRc == NM_V2_OK) {
-+                (void)nm_v2_batch_barrier(_cmdBuf->_batch, 1u, 1u);
-+                _cmdBuf->_hasGpuCommands = YES;
-+            }
-+        }
-     }
-     if (d->_isImmutableGpuRo) {
-@@ -41608,7 +41670,8 @@
+@@ -42718,7 +42718,8 @@
          //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
          //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
          //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!

@@ -363,7 +363,10 @@ def main() -> None:
         '        if(retired)status=retired;else ++stats_.references_retired;\n'
         '    }\n'
         '    if(status)return poison();\n',
-    })
+        '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n':
+            '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n'
+            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n',
+    }, 'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
 
     gen_user_client = make_compile_view(out, adreno / 'NativeAdrenoUserClient.cpp', {
         '    const size_t bytes=entry->memory.bytes();\n':
