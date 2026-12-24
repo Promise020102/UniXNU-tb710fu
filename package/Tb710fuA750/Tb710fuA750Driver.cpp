@@ -94,6 +94,10 @@ extern volatile uint32_t native_adreno_fence_wait[8];
 extern volatile uint32_t native_adreno_fence_pending[8];
 extern volatile uint32_t native_adreno_unstick[15];
 extern volatile uint32_t native_adreno_stall_kick[26];
+extern volatile uint32_t native_adreno_stall[24];
+extern volatile uint32_t native_adreno_stall_mem[59];
+extern volatile uint32_t native_adreno_stall_ring[10];
+extern volatile uint32_t native_adreno_recover_trace[4];
 extern volatile uint32_t native_adreno_stall_hang;
 extern volatile uint64_t native_adreno_submit_us[8];
 
@@ -2287,6 +2291,34 @@ extern "C" void tb710fu_a750_report(void)
            (unsigned long long)native_adreno_submit_us[0], (unsigned long long)native_adreno_submit_us[1],
            (unsigned long long)native_adreno_submit_us[2], (unsigned long long)native_adreno_submit_us[3],
            (unsigned long long)native_adreno_submit_us[5], (unsigned long long)native_adreno_submit_us[6]);
+    printf("TB710FU A750: stall f=%u to=%u rbbm=%08x/%08x/%08x/%08x int=%08x cp=%08x/%08x/%08x rp=%x wp=%x\n",
+           native_adreno_stall[0], native_adreno_stall[1],
+           native_adreno_stall[2], native_adreno_stall[3], native_adreno_stall[4], native_adreno_stall[5],
+           native_adreno_stall[6], native_adreno_stall[7], native_adreno_stall[8], native_adreno_stall[9],
+           native_adreno_stall[10], native_adreno_stall[11]);
+    printf("TB710FU A750: stall_ib ib1=%08x_%08x rem=%x ib2=%08x_%08x rem=%x bv=%08x,%08x,%08x,%08x,%08x,%08x\n",
+           native_adreno_stall[13], native_adreno_stall[12], native_adreno_stall[14],
+           native_adreno_stall[16], native_adreno_stall[15], native_adreno_stall[17],
+           native_adreno_stall[18], native_adreno_stall[19], native_adreno_stall[20],
+           native_adreno_stall[21], native_adreno_stall[22], native_adreno_stall[23]);
+    printf("TB710FU A750: stall_ring next=%u wait=%u r=%u ld=%u fl=%u u=%u/%u job=%08x age=%u pend=%u rec=[%u,%x,%u,%u]\n",
+           native_adreno_stall_ring[0], native_adreno_stall_ring[1], native_adreno_stall_ring[2],
+           native_adreno_stall_ring[3], native_adreno_stall_ring[4], native_adreno_stall_ring[5],
+           native_adreno_stall_ring[6], native_adreno_stall_ring[7], native_adreno_stall_ring[8],
+           native_adreno_stall_ring[9],
+           native_adreno_recover_trace[0], native_adreno_recover_trace[1],
+           native_adreno_recover_trace[2], native_adreno_recover_trace[3]);
+    printf("TB710FU A750: stall_mem flt=%08x/%08x/%08x/%08x hdr=%08x h=%u/%u/%u\n",
+           native_adreno_stall_mem[0], native_adreno_stall_mem[1],
+           native_adreno_stall_mem[2], native_adreno_stall_mem[3],
+           native_adreno_stall_mem[4],
+           native_adreno_stall_mem[56], native_adreno_stall_mem[57], native_adreno_stall_mem[58]);
+    printf("TB710FU A750: stall_pm4a %08x %08x %08x %08x %08x %08x %08x %08x\n",
+           native_adreno_stall_mem[5], native_adreno_stall_mem[6], native_adreno_stall_mem[7], native_adreno_stall_mem[8],
+           native_adreno_stall_mem[9], native_adreno_stall_mem[10], native_adreno_stall_mem[11], native_adreno_stall_mem[12]);
+    printf("TB710FU A750: stall_pm4b %08x %08x %08x %08x %08x %08x %08x %08x\n",
+           native_adreno_stall_mem[13], native_adreno_stall_mem[14], native_adreno_stall_mem[15], native_adreno_stall_mem[16],
+           native_adreno_stall_mem[17], native_adreno_stall_mem[18], native_adreno_stall_mem[19], native_adreno_stall_mem[20]);
     for (unsigned i = 0; i < 8u; ++i) {
         const uint64_t m = native_adreno_long_jobs[i][0];
         const uint64_t us = native_adreno_long_jobs[i][1];
