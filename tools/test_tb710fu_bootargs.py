@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 import tomllib
 
-from tb710fu_bootargs import BOARD_TOML, BOOT_ARGS_LIMIT, load_boot_args
+from tb710fu_bootargs import BOARD_TOML, BOOT_ARGS_LIMIT, check_bootarg_registry, load_boot_args
 
 
 class DesktopArgsTests(unittest.TestCase):
@@ -47,6 +47,9 @@ class DesktopArgsTests(unittest.TestCase):
                 extra=["tb710fu-als=1", "fb-gamma=1", "pad=" + "x" * pad_len],
                 experimental=["fb-gamma"],
             )
+
+    def test_bootarg_registry_is_synced(self):
+        self.assertEqual(check_bootarg_registry(), [])
 
 
 if __name__ == "__main__":

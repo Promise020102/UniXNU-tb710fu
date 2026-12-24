@@ -216,6 +216,7 @@ def run_python_and_static_suite() -> list[CaseResult]:
         ("static-verify", "verify_kernel_l1_series", [py, "tools/verify/verify_kernel_l1.py", "--check-series"]),
         ("static-verify", "check_refs", [py, "tools/verify/check_refs.py"]),
         ("static-verify", "tb710fu_bootargs_check", [py, "tools/tb710fu_bootargs.py", "--check"]),
+        ("static-verify", "tb710fu_bootargs_registry", [py, "tools/tb710fu_bootargs.py", "--check-registry"]),
     ]
     for suite, name, cmd in checks:
         rc, out, dt = run_cmd(cmd)
