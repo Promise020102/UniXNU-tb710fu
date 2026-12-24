@@ -467,6 +467,7 @@ struct TbDpuUbwcSlot {
     uint64_t compFirstPa;
     uint64_t compMidPa;
     uint64_t compLastPa;
+    void *compDesc;
     uint32_t compIova;
     uint32_t pixelOffset;
     uint32_t pixelPitch;
@@ -661,6 +662,91 @@ extern "C" void tb710fu_dpu_unpair_ubwc_companion(uint64_t compFirstPa)
             gUbwcSlots[i].paired = false;
             gUbwcSlots[i].compIova = 0;
             gUbwcSlots[i].compFirstPa = 0;
+            gUbwcSlots[i].compDesc = nullptr;
+            ++cleared;
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    if (cleared) __atomic_fetch_add(&gUbwcStats[4], uint64_t(cleared), __ATOMIC_RELAXED);
+}
+
+/* Strong consumer-side hooks for upstream Adreno740 (NativeAdrenoScanoutSync.h). */
+extern "C" bool native_adreno_dpu_ubwc_ready(void)
+{
+    return __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) > 0;
+}
+
+extern "C" bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa)
+{
+    return tb710fu_dpu_has_direct_surface(first_pa);
+}
+
+extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
+                                                  uint32_t bytes, uint32_t m0,
+                                                  uint32_t m1, uint32_t m2)
+{
+    if (!anchor_pa || !companion_desc || !bytes ||
+        __atomic_load_n(&gUbwcMode, __ATOMIC_RELAXED) <= 0) {
+        return false;
+    }
+    IOMemoryDescriptor *desc = reinterpret_cast<IOMemoryDescriptor *>(companion_desc);
+    const size_t totalPages = (size_t(bytes) + 4095u) >> 12;
+    if (!totalPages || totalPages > 8192u) {
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return false;
+    }
+    uint64_t *pages = static_cast<uint64_t *>(IOMalloc(totalPages * sizeof(uint64_t)));
+    if (!pages) {
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return false;
+    }
+    size_t idx = 0;
+    uint64_t off = 0;
+    const uint64_t totalBytesAligned = uint64_t(totalPages) << 12;
+    while (off < totalBytesAligned && idx < totalPages) {
+        IOByteCount segLen = 0;
+        const addr64_t pa = desc->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+        if (!pa || (pa & 4095u) || segLen < 4096u) {
+            IOFree(pages, totalPages * sizeof(uint64_t));
+            __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+            return false;
+        }
+        const uint64_t take = (segLen & ~uint64_t(4095u));
+        for (uint64_t pos = 0; pos < take && off < totalBytesAligned && idx < totalPages; pos += 4096u, off += 4096u) {
+            pages[idx++] = uint64_t(pa) + pos;
+        }
+    }
+    if (idx != totalPages) {
+        IOFree(pages, totalPages * sizeof(uint64_t));
+        __atomic_fetch_add(&gUbwcStats[3], 1ull, __ATOMIC_RELAXED);
+        return false;
+    }
+    const int rc = tb710fu_dpu_pair_ubwc_companion(anchor_pa, pages, static_cast<unsigned>(idx),
+                                                   m0, m1, m2, bytes);
+    IOFree(pages, totalPages * sizeof(uint64_t));
+    if (rc != 0) return false;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcSlots; ++i) {
+        if (gUbwcSlots[i].valid && gUbwcSlots[i].paired && gUbwcSlots[i].linearFirstPa == anchor_pa) {
+            gUbwcSlots[i].compDesc = companion_desc;
+            break;
+        }
+    }
+    if (gUbwcLock) IOLockUnlock(gUbwcLock);
+    return true;
+}
+
+extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
+{
+    if (!companion_desc) return;
+    unsigned cleared = 0;
+    if (gUbwcLock) IOLockLock(gUbwcLock);
+    for (unsigned i = 0; i < kUbwcSlots; ++i) {
+        if (gUbwcSlots[i].paired && gUbwcSlots[i].compDesc == companion_desc) {
+            gUbwcSlots[i].paired = false;
+            gUbwcSlots[i].compIova = 0;
+            gUbwcSlots[i].compFirstPa = 0;
+            gUbwcSlots[i].compDesc = nullptr;
             ++cleared;
         }
     }

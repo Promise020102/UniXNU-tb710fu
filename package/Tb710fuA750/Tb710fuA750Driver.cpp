@@ -156,7 +156,7 @@ constexpr unsigned kGpuIrqSpi       = 332u;
 constexpr uint64_t kRscDrv2Base     = 0x17a20000ull;
 constexpr unsigned kRscTcsOffset    = 0xd00u;
 constexpr uint32_t kCxProxyLevel    = 0x180u;
-constexpr size_t   kCpuPage         = 4096u;
+inline size_t cpuPageBytes() { return static_cast<size_t>(PAGE_SIZE); }
 constexpr size_t   kGpuPage         = 4096u;
 constexpr uint64_t kOutputLimit     = 1ull << 36;
 constexpr size_t   kSqePayloadBytes = TB710FU_A750_SQE_BYTES - sizeof(uint32_t);
@@ -210,16 +210,17 @@ struct DmaBuffer {
 
 IOReturn allocDmaBuffer(DmaBuffer &buf, size_t bytes, bool contiguous, bool writeCombine)
 {
-    const size_t capacity = (bytes + kCpuPage - 1u) & ~(kCpuPage - 1u);
+    const size_t cpuPage = cpuPageBytes();
+    const size_t capacity = (bytes + cpuPage - 1u) & ~(cpuPage - 1u);
     const IOOptionBits baseOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
                                   static_cast<IOOptionBits>(kIOMemoryMapperNone);
     const IOOptionBits cache = writeCombine ? kIOMapWriteCombineCache : kIOMapDefaultCache;
     IOBufferMemoryDescriptor *mem = contiguous
         ? IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
               kernel_task, baseOpts | kIOMemoryPhysicallyContiguous, capacity,
-              (kOutputLimit - 1ull) & ~(kCpuPage - 1ull))
+              (kOutputLimit - 1ull) & ~(uint64_t(cpuPage) - 1ull))
         : IOBufferMemoryDescriptor::inTaskWithOptions(
-              nullptr, baseOpts | kIOMemoryPageable | cache, capacity, kCpuPage);
+              nullptr, baseOpts | kIOMemoryPageable | cache, capacity, cpuPage);
     if (!mem) return kIOReturnNoMemory;
     IOReturn kr = mem->prepare();
     if (kr != kIOReturnSuccess) {
@@ -232,19 +233,19 @@ IOReturn allocDmaBuffer(DmaBuffer &buf, size_t bytes, bool contiguous, bool writ
     IOByteCount segLen = 0;
     const uint64_t phys = contiguous ? mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) : 0;
     if (!cpu || (map && map->getLength() != capacity) ||
-        (reinterpret_cast<uintptr_t>(cpu) & (kCpuPage - 1u)) ||
-        (contiguous && (!phys || (phys & (kCpuPage - 1u)) || segLen < capacity || phys > kOutputLimit - capacity))) {
+        (reinterpret_cast<uintptr_t>(cpu) & (cpuPage - 1u)) ||
+        (contiguous && (!phys || (phys & (cpuPage - 1u)) || segLen < capacity || phys > kOutputLimit - capacity))) {
         OSSafeReleaseNULL(map);
         (void)mem->complete();
         mem->release();
         return kIOReturnUnsupported;
     }
     if (writeCombine) {
-        for (size_t off = 0; off < capacity; off += kCpuPage) {
+        for (size_t off = 0; off < capacity; off += cpuPage) {
             IOByteCount len = 0;
             const uint64_t pa = mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
-            if (!pa || (pa & (kCpuPage - 1u)) || len < kCpuPage || pa > kOutputLimit - kCpuPage ||
-                NativeAdrenoMaintainPhysicalPages(pa, kCpuPage, NativeAdrenoCleanInvalidate) != kIOReturnSuccess) {
+            if (!pa || (pa & (cpuPage - 1u)) || len < cpuPage || pa > kOutputLimit - cpuPage ||
+                NativeAdrenoMaintainPhysicalPages(pa, cpuPage, NativeAdrenoCleanInvalidate) != kIOReturnSuccess) {
                 OSSafeReleaseNULL(map);
                 (void)mem->complete();
                 mem->release();
@@ -785,7 +786,7 @@ IOReturn stageGmuDma()
     if (kr != kIOReturnSuccess) return kr;
 
     size_t maxRanges = 0;
-    for (const auto &e : kGmuExtents) maxRanges += e.bytes / kCpuPage;
+    for (const auto &e : kGmuExtents) maxRanges += e.bytes / kGpuPage;
     auto *ranges = static_cast<ArmSmmu4KRange *>(IOMallocData(maxRanges * sizeof(ArmSmmu4KRange)));
     if (!ranges) return kIOReturnNoMemory;
 
@@ -797,17 +798,17 @@ IOReturn stageGmuDma()
         const unsigned perms = ArmSmmu4KRead | ArmSmmu4KWrite |
                                (ext.executable ? (ArmSmmu4KExecute | ArmSmmu4KPrivileged) : 0u);
         const size_t first = rangeCount;
-        for (size_t off = 0; off < ext.bytes; off += kCpuPage) {
+        for (size_t off = 0; off < ext.bytes; off += kGpuPage) {
             IOByteCount seg = 0;
             const uint64_t pa = gGmuBuffers[i].memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
-            if (!pa || (pa & (kCpuPage - 1u)) || seg < kCpuPage || pa > kOutputLimit - kCpuPage) {
+            if (!pa || (pa & (kGpuPage - 1u)) || seg < kGpuPage || pa > kOutputLimit - kGpuPage) {
                 kr = kIOReturnUnsupported;
                 break;
             }
             if (rangeCount > first && ranges[rangeCount - 1].physical + ranges[rangeCount - 1].bytes == pa) {
-                ranges[rangeCount - 1].bytes += kCpuPage;
+                ranges[rangeCount - 1].bytes += kGpuPage;
             } else {
-                ranges[rangeCount++] = {ext.iova + off, pa, kCpuPage, perms, 0u, 2u};
+                ranges[rangeCount++] = {ext.iova + off, pa, kGpuPage, perms, 0u, 2u};
             }
         }
         leaves += ext.bytes / kGpuPage;
