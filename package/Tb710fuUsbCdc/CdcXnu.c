@@ -84,6 +84,8 @@ extern void tb710fu_a750_start(void)
     __attribute__((weak_import));
 extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
+extern void tb710fu_a750_cmd(const char *arg)
+    __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
 extern void tb710fu_battery_report(void)
@@ -1020,8 +1022,10 @@ static void cdc_exec_pending_cmd(void)
         else cdc_log("TB710FU FRAME error reason=unavailable\n");
         return;
     } else if (cmd == 13u) {
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
         cdc_log("TB710FU CDC: cmd=gpu\n");
-        if (tb710fu_a750_report) tb710fu_a750_report();
+        if (arg && tb710fu_a750_cmd) tb710fu_a750_cmd(arg);
+        else if (tb710fu_a750_report) tb710fu_a750_report();
         else cdc_log("TB710FU SHELL: gpu unavailable\n");
         return;
     } else if (cmd == 14u) {

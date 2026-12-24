@@ -369,6 +369,8 @@ uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
 TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 uint32_t gDcvsBcl = 0;
+uint32_t gDcvsForceLevel = 0;
+uint32_t gDcvsPendingCtrl = 0; // 1=acd0, 2=bcl0
 
 struct GpuLlccSliceState {
     uint32_t stage = 0;
@@ -1987,6 +1989,20 @@ void dcvsWorker(void *, wait_result_t)
             const unsigned limit = floorLvl + (ceiling - floorLvl) * headroom / span;
             if (target > limit) target = limit;
         }
+        const uint32_t pendCtrl = __atomic_exchange_n(&gDcvsPendingCtrl, 0u, __ATOMIC_ACQ_REL);
+        if (pendCtrl == 1u || pendCtrl == 2u) {
+            const uint32_t feat = (pendCtrl == 1u) ? 12u : 11u;
+            const uint32_t cmd[3] = {feat, 0u, 0u};
+            uint32_t hdr = 0, err = 0;
+            const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
+            printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
+            if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
+        }
+        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
+        if (forced >= 1u && forced <= kTop) {
+            target = forced;
+            idleSleepMs = 16u;
+        }
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
             level = target;
@@ -2330,4 +2346,33 @@ extern "C" void tb710fu_a750_report(void)
                (unsigned)((m >> 32) & 0xffu), (unsigned)((m >> 52) & 0xfu),
                (unsigned long long)native_adreno_long_jobs[i][6]);
     }
+}
+
+extern "C" void tb710fu_a750_cmd(const char *arg)
+{
+    if (!arg || !arg[0]) {
+        tb710fu_a750_report();
+        return;
+    }
+    if (strcmp(arg, "acd0") == 0) {
+        __atomic_store_n(&gDcvsPendingCtrl, 1u, __ATOMIC_RELEASE);
+        printf("TB710FU A750: queued acd0\n");
+        return;
+    }
+    if (strcmp(arg, "bcl0") == 0) {
+        __atomic_store_n(&gDcvsPendingCtrl, 2u, __ATOMIC_RELEASE);
+        printf("TB710FU A750: queued bcl0\n");
+        return;
+    }
+    if (arg[0] >= '0' && arg[0] <= '9') {
+        uint32_t lvl = 0u;
+        for (const char *p = arg; *p >= '0' && *p <= '9'; ++p) {
+            lvl = lvl * 10u + static_cast<uint32_t>(*p - '0');
+            if (lvl > 32u) lvl = 32u;
+        }
+        __atomic_store_n(&gDcvsForceLevel, lvl, __ATOMIC_RELEASE);
+        printf("TB710FU A750: force_opp=%u (active_opps=%u)\n", lvl, gGpuActiveOpps);
+        return;
+    }
+    tb710fu_a750_report();
 }
