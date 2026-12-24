@@ -982,8 +982,12 @@ int stageGmuFirmwareAndHfi()
     ShengGmuVoteInputs votes{};
     votes.chip_id = SHENG_GMU_CHIP_ID;
     // Read SM8650 QFPROM gpu_speed_bin@0x221c209b bits[6:4] (TB710FU adt-input.dts).
-    // Speed-bin 0 selects qcom,gpu-pwrlevels-1 (14 active levels, up to 1000 MHz);
-    // other bins stay on qcom,gpu-pwrlevels-0 (12 active levels, up to 903 MHz).
+    // TB710FU (SM8650Q-AB 6-core, sku_code=0x00) uses qcom,gpu-pwrlevels-3 (12 active
+    // levels, 231..903 MHz, ARC 0x034..0x180). Hardware OPP sweep verified that ARC 0x1a0
+    // levels 13/14 (950/1000 MHz) collapse the GPU clock ~40x to XO (~19.2 MHz) on this
+    // silicon even with ACD/BCL disabled, whereas level 12 (903 MHz) runs at full speed.
+    // Default to 13u (12 active OPPs up to 903 MHz); allow 15u only if explicitly forced
+    // with boot-arg gpu-speedbin=2.
     uint32_t speedBin = 0xffu;
     if (IOMemoryMap *qfMap = mapMmio(0x221c2000ull, 0x1000u)) {
         const uint32_t w98 = mmioRead32(qfMap->getVirtualAddress(), 0x98u);
@@ -991,9 +995,9 @@ int stageGmuFirmwareAndHfi()
         if (w98 != UINT32_MAX) speedBin = (w98 >> 28) & 7u;
     }
     gGpuSpeedBin = speedBin;
-    uint32_t speedBinEnable = 1u;
+    uint32_t speedBinEnable = 0u;
     PE_parse_boot_argn("gpu-speedbin", &speedBinEnable, sizeof(speedBinEnable));
-    votes.max_opps = (speedBin == 0u && speedBinEnable == 1u) ? 15u : 13u;
+    votes.max_opps = (speedBin == 0u && speedBinEnable == 2u) ? 15u : 13u;
     uint32_t stockDvfs = 0;
     const bool useStockDvfs = PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) && stockDvfs == 1u;
     uint32_t acdEnable = 1u;
