@@ -16,6 +16,12 @@
     "repository": "UniXNU/DarwinBoot",
     "commit": "5243c68ec332a227fe3680cd5da6d5a0e127035c"
   },
+  "native_metal": {
+    "repository": "UniXNU/NativeMetal",
+    "commit": "24d15979cf470f90b312c2c5db42f41a80638e0b",
+    "branch": "fix/ubwc-a740-uncompressed-byte-0x1f",
+    "submodule_path": "external/NativeMetal"
+  },
   "hardware_reference": {
     "repository": "SpendyYT/tb710fu-linux",
     "commit": "4d04410798b538fbe4b50664e3a66d9500a2ed31"
