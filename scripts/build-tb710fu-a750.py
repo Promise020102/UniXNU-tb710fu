@@ -335,7 +335,8 @@ def main() -> None:
     # Caihong's retirement path synchronizes imported writes while the job
     # still holds its mapping references. Apply that ordering to the R16
     # synchronous path, which retains its per-submit access manifest.
-    gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+    submit_source = adreno / 'NativeAdrenoSubmit.cpp'
+    submit_replacements = {
         # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
         # submission. In single-ring mode submitFramed owns the sequence.
         # Seed the software prefix from that ring, then keep the upstream
@@ -375,7 +376,17 @@ def main() -> None:
         '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n':
             '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n'
             '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n',
-    }, 'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
+    }
+    # The current Adreno740 source already carries the single-ring fence
+    # numbering fix in its upstream implementation. Do not require the old
+    # two-line source anchor when that equivalent code is present.
+    submit_anchor = '    uint32_t issued=fence_issued_;\n' \
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n'
+    if submit_anchor not in submit_source.read_text():
+        submit_replacements.pop(submit_anchor, None)
+    gen_submit = make_compile_view(
+        out, submit_source, submit_replacements,
+        'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
 
     gen_user_client = make_compile_view(out, adreno / 'NativeAdrenoUserClient.cpp', {
         '    const size_t bytes=entry->memory.bytes();\n':
