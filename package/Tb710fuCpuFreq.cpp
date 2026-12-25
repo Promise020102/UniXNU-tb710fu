@@ -195,7 +195,7 @@ Window gCpuTsens0, gCpuTsens1;
 Levels gLevels[kDomains], gL3Levels;
 LlccCpussState gLlccCpuss;
 unsigned gMode = 4;
-unsigned gTurboOppEnabled = 0;
+unsigned gTurboOppEnabled = 1;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
 unsigned gFrameMs = 250;

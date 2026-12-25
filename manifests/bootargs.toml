@@ -158,7 +158,7 @@ description = "Peer-cluster CPUFreq coupling override for experiments."
 [[bootarg]]
 name = "tb710fu-cpufreq-turbo"
 type = "u32"
-default = "0"
+default = "1"
 driver = "Tb710fuCpuFreq.cpp"
 layer = "L1.5"
 diagnostic = true
