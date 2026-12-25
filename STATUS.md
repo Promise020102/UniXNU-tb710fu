@@ -1,7 +1,7 @@
 # TB710FU Clean-Room Status
 
 > Authoritative compact status (hard limit: <= 80 lines; enforced by `.githooks/pre-commit`).
-> `main` holds the hardware-verified `pl298` baseline; `dev` is ahead with `pl319`–`pl325l` and clean-room governance updates.
+> `main` holds the hardware-verified `pl298` baseline; `dev` is ahead with `pl319`–`pl338` and clean-room governance updates.
 
 ## Hardware-Verified Subsystems (`pl298` Baseline, 2026-12-22)
 
@@ -20,14 +20,19 @@
 - **Wi-Fi 7 & Bluetooth (WCN7850, PR #14 + #16 + #38)**: `wifi=5` native `IO80211Controller` + `unixnu-wpa_supplicant` (CN 5 GHz + ch157, SAE/OWE/802.11r, cold-boot `airportd` auto-join `sta=6`, 0% loss); `bt=4` 3 Mbaud UART + QCA IBS + VSC shim.
 - **Platform Standby & Core Platform**: Internal UFS APFS root + persistent Data + `/` capacity forwarding (`0024`), NT36532 SPI touch, dual SY7758 backlight, ADSP GLINK battery/`AppleSMC`, `platform-sleep=1` single-press Power/Hall wake, App Store/FairPlay, PlayCover.
 
-## In-Tree `dev` Additions (`pl319`–`pl325l`, Updated 2026-12-25)
+## In-Tree `dev` Additions (`pl319`–`pl338`, Updated 2026-12-25)
 
-> Stage note: merged in `dev` source; formal hardware benchmark & cold-boot sign-off pending unless explicitly noted.
+> Stage note: `pl326`–`pl338` hardware-verified on macOS 27.3 (`2E19679B-C8B8-3413-84C7-7612AE3689E1`); earlier `pl319`–`pl325l` items remain pending formal MCPE/cold-boot sign-off unless noted.
 
+- **Performance & Memory Optimizations (`pl326`–`pl338`, Hardware-Verified)**:
+  - Cache & ARM crypto `sysctl` exposure (`0038`: L1 64 KiB, L2 256/512 KiB, `FEAT_AES/PMULL/SHA1/SHA256=1`; Python SHA256 `1.51 → 2.05 GB/s`).
+  - Cortex-X4 (`cpu5`) prime pset affinity, steal-guard & idle compaction (`0039`: `1T UI/IN/DF` on `cpu5` `0% → 24.0% / 25.2% / 19.0%`).
+  - UFS 4.0 16 KiB PRDT + 4-slot direct read pipeline (`0018`: `F_NOCACHE` seq read `898 → 1390–1519 MB/s`, 4K QD1 `16,026 IOPS`).
+  - Per-CPU sharded `perfctlCsw` counters (`Tb710fuCpuFreq.cpp`), opt-in `tb710fu-cpufreq-turbo` (kept default `0` after `pl336` 4T/6T regression), native `kc-segment-release=1` (`+40.14 MiB` physical RAM reclaimed, `0` bytes dropped), and persistent `-j2` tablet build script (`scripts/build-tb710fu-local.sh`).
 - **DPU UBWC 4.0 Direct Scanout (`pl322`–`pl325g`)**: `gUbwcMode=2` default in `GopDisplaySupport.cpp`, gated on GPU first-write fence + copy-on-promote (`0055`) + companion cache clean; pending final MCPE/cold-boot sign-off.
 - **Hybrid 16K CPU / 4K GPU Pages & Swap (`pl325`–`pl325l`)**: 16K CPU + 4K GPU SMMU hybrid pages (`Adreno740@0bd6c5e`), swap activation fix + A750 CS tex coherency & UBWC4 reuse flag init (`pl325l`).
-- **SoC Scheduling, Memory & Thermal (`R1`–`R3`, `pl319`–`pl321`, `pl325k`)**: 4-cluster Edge topology, CLPC-lite `sched_perfcontrol`, LLCC CPUSS SCID 1, BWMON-LLCC/DDR memlat, GPU ACD, smooth CPU thermal taper, GPU OPP cap at 903 MHz (`pl325k` workaround for 950/1000 MHz clock collapse), and lock-window FUS wake deferral (`56ff922`).
-- **Clean-Room Governance (2026-12-25)**: Split XNU patches into L1 `patches/xnu/core/` (`13/15`) + L1.5 `patches/xnu/platform/` (`24`); static series-verified (pending bounded CI kernel build).
+- **SoC Scheduling, Memory & Thermal (`R1`–`R3`, `pl319`–`pl321`, `pl325k`)**: 4-cluster Edge topology, CLPC-lite `sched_perfcontrol`, LLCC CPUSS SCID 1, BWMON-LLCC/DDR memlat, GPU ACD, smooth CPU thermal taper, GPU OPP cap at 903 MHz (`pl325k` hardware bin ceiling), and lock-window FUS wake deferral (`56ff922`).
+- **Clean-Room Governance (2026-12-25)**: Split XNU patches into L1 `patches/xnu/core/` (`13/15`) + L1.5 `patches/xnu/platform/` (`26`); `manifests/bootargs.toml` bidirectional validator passing.
 
 ## Open Items
 
